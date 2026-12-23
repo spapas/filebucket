@@ -1,0 +1,13 @@
+services:
+  filebucket:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./data:/data
+    environment:
+      BUCKET_MAX_MB: "1024"
+    # Bind-mounted ./data must be writable by uid 65532:
+    #   sudo chown -R 65532:65532 ./data
+    # or override here: user: "1000:1000"

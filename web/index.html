@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>filebucket</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <a class="brand" href="/" id="home">filebucket</a>
+  <input id="q" type="search" placeholder="Search files…" autocomplete="off">
+  <span class="spacer"></span>
+  <button id="mkdir">New folder</button>
+  <button id="pick" class="primary">Upload</button>
+  <input id="file" type="file" multiple hidden>
+</header>
+
+<main id="browse">
+  <nav id="crumbs"></nav>
+  <div id="flash" hidden></div>
+  <table id="list">
+    <thead><tr><th>Name</th><th class="num">Size</th><th class="num">Modified</th><th></th></tr></thead>
+    <tbody id="rows"></tbody>
+  </table>
+  <p id="empty" hidden>Empty folder. Drop files here to upload.</p>
+</main>
+
+<main id="editor" hidden>
+  <div class="bar">
+    <button id="back">← Back</button>
+    <strong id="edTitle"></strong>
+    <span class="spacer"></span>
+    <button id="preview" hidden>Preview</button>
+    <button id="save" class="primary">Save</button>
+  </div>
+  <div class="panes" id="panes">
+    <textarea id="edText" spellcheck="false"></textarea>
+    <iframe id="edPrev" sandbox="allow-popups allow-popups-to-escape-sandbox" hidden></iframe>
+  </div>
+</main>
+
+<div id="drop" hidden>Drop to upload</div>
+<script src="/app.js"></script>
+</body>
+</html>

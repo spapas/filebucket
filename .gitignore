@@ -1,0 +1,5 @@
+data/
+filebucket
+filebucket.exe
+*.test
+*.out

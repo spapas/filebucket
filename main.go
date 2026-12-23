@@ -1,0 +1,94 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"strconv"
+	"syscall"
+	"time"
+)
+
+// Config is read once from the environment at startup.
+type Config struct {
+	Root  string
+	Addr  string
+	MaxMB int64
+}
+
+const (
+	envRoot         = "BUCKET_ROOT"
+	envAddr         = "BUCKET_ADDR"
+	envMaxMB        = "BUCKET_MAX_MB"
+	defaultRoot     = "data"
+	defaultAddr     = ":8080"
+	defaultMaxMB    = 1024
+	shutdownTimeout = 5 * time.Second
+	headerTimeout   = 10 * time.Second
+)
+
+func loadConfig() Config {
+	return Config{
+		Root:  envOr(envRoot, defaultRoot),
+		Addr:  envOr(envAddr, defaultAddr),
+		MaxMB: envInt(envMaxMB, defaultMaxMB),
+	}
+}
+
+func envOr(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
+}
+
+func envInt(key string, def int64) int64 {
+	v := os.Getenv(key)
+	if v == "" {
+		return def
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || n <= 0 {
+		return def
+	}
+	return n
+}
+
+func main() {
+	cfg := loadConfig()
+	if err := os.MkdirAll(cfg.Root, 0o755); err != nil {
+		log.Fatalf("create root: %v", err)
+	}
+
+	store, err := NewStore(cfg.Root, cfg.MaxMB<<20)
+	if err != nil {
+		log.Fatalf("store: %v", err)
+	}
+
+	srv := &http.Server{
+		Addr:              cfg.Addr,
+		Handler:           newRouter(store),
+		ReadHeaderTimeout: headerTimeout,
+	}
+
+	// Server runs in its own goroutine so main can wait for a stop signal.
+	go func() {
+		log.Printf("filebucket listening on %s root=%s", cfg.Addr, store.Root())
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("serve: %v", err)
+		}
+	}()
+
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
+	<-stop
+
+	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+	if err := srv.Shutdown(ctx); err != nil {
+		log.Printf("shutdown: %v", err)
+	}
+}
