@@ -5,7 +5,6 @@ import (
 	"embed"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"io/fs"
 	"log"
@@ -33,7 +32,7 @@ func newRouter(st *Store) http.Handler {
 	if err != nil {
 		log.Fatalf("embed: %v", err)
 	}
-	mux.Handle("GET /", http.FileServerFS(sub))
+	mux.Handle("GET /", uiHeaders(http.FileServerFS(sub)))
 
 	mux.HandleFunc("GET /api/list", a.list)
 	mux.HandleFunc("GET /api/search", a.search)
@@ -68,6 +67,39 @@ func (r *statusRec) WriteHeader(code int) {
 	r.ResponseWriter.WriteHeader(code)
 }
 
+// Unwrap lets http.ResponseController reach the underlying writer.
+func (r *statusRec) Unwrap() http.ResponseWriter { return r.ResponseWriter }
+
+// uiHeaders adds conservative headers to the embedded app pages only;
+// /files sets its own CSP sandbox instead.
+func uiHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Referrer-Policy", "no-referrer")
+		h.Set("Content-Security-Policy", "object-src 'none'; base-uri 'none'; form-action 'none'")
+		next.ServeHTTP(w, r)
+	})
+}
+
+const maxJSONBytes = 1 << 20
+
+// decodeJSON reads a small JSON body and writes the error response itself.
+// Returns false when the caller must stop.
+func decodeJSON(w http.ResponseWriter, r *http.Request, v any) bool {
+	err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxJSONBytes)).Decode(v)
+	if err == nil {
+		return true
+	}
+	var maxErr *http.MaxBytesError
+	if errors.As(err, &maxErr) {
+		fail(w, err)
+		return false
+	}
+	fail(w, ErrBadPath)
+	return false
+}
+
 func writeJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(v); err != nil {
@@ -78,17 +110,29 @@ func writeJSON(w http.ResponseWriter, v any) {
 func fail(w http.ResponseWriter, err error) {
 	var maxErr *http.MaxBytesError
 	status := http.StatusInternalServerError
+	msg := "internal error"
 	switch {
 	case errors.Is(err, ErrBadPath), errors.Is(err, ErrBadType):
-		status = http.StatusBadRequest
+		status, msg = http.StatusBadRequest, err.Error()
 	case errors.Is(err, ErrNotFound):
-		status = http.StatusNotFound
+		status, msg = http.StatusNotFound, err.Error()
 	case errors.Is(err, ErrExists):
-		status = http.StatusConflict
+		status, msg = http.StatusConflict, err.Error()
 	case errors.Is(err, ErrTooBig), errors.As(err, &maxErr):
-		status = http.StatusRequestEntityTooLarge
+		status, msg = http.StatusRequestEntityTooLarge, ErrTooBig.Error()
+	case os.IsPermission(err):
+		status, msg = http.StatusForbidden, "forbidden"
+	case errors.Is(err, fs.ErrNotExist):
+		status, msg = http.StatusNotFound, ErrNotFound.Error()
+	case errors.Is(err, fs.ErrExist):
+		status, msg = http.StatusConflict, ErrExists.Error()
 	}
-	http.Error(w, err.Error(), status)
+	// Internal errors are logged but never leaked to the client; raw os
+	// errors contain absolute server paths.
+	if status == http.StatusInternalServerError {
+		log.Printf("error: %v", err)
+	}
+	http.Error(w, msg, status)
 }
 
 func (a *api) list(w http.ResponseWriter, r *http.Request) {
@@ -157,8 +201,7 @@ func (a *api) mkdir(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Path string `json:"path"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-		fail(w, ErrBadPath)
+	if !decodeJSON(w, r, &in) {
 		return
 	}
 	if err := a.store.Mkdir(in.Path); err != nil {
@@ -172,8 +215,7 @@ func (a *api) remove(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Path string `json:"path"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-		fail(w, ErrBadPath)
+	if !decodeJSON(w, r, &in) {
 		return
 	}
 	if err := a.store.Delete(in.Path); err != nil {
@@ -188,8 +230,7 @@ func (a *api) rename(w http.ResponseWriter, r *http.Request) {
 		From string `json:"from"`
 		To   string `json:"to"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-		fail(w, ErrBadPath)
+	if !decodeJSON(w, r, &in) {
 		return
 	}
 	if err := a.store.Rename(in.From, in.To); err != nil {
@@ -263,7 +304,11 @@ func (a *api) file(w http.ResponseWriter, r *http.Request) {
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Content-Security-Policy", "sandbox allow-scripts allow-popups")
 	if r.URL.Query().Get("download") != "" {
-		h.Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", path.Base(rel)))
+		cd := mime.FormatMediaType("attachment", map[string]string{"filename": path.Base(rel)})
+		if cd == "" {
+			cd = "attachment"
+		}
+		h.Set("Content-Disposition", cd)
 	} else if ct := mime.TypeByExtension(path.Ext(rel)); ct != "" {
 		h.Set("Content-Type", ct)
 	} else if cat := category(rel); cat == CatText || cat == CatMarkdown {

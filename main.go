@@ -28,6 +28,8 @@ const (
 	defaultMaxMB    = 1024
 	shutdownTimeout = 5 * time.Second
 	headerTimeout   = 10 * time.Second
+	idleTimeout     = 120 * time.Second
+	maxHeaderBytes  = 64 << 10
 )
 
 func loadConfig() Config {
@@ -72,6 +74,8 @@ func main() {
 		Addr:              cfg.Addr,
 		Handler:           newRouter(store),
 		ReadHeaderTimeout: headerTimeout,
+		IdleTimeout:       idleTimeout,
+		MaxHeaderBytes:    maxHeaderBytes,
 	}
 
 	// Server runs in its own goroutine so main can wait for a stop signal.

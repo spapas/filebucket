@@ -153,6 +153,13 @@ func (s *Store) List(rel string) ([]Entry, error) {
 	if err != nil {
 		return nil, err
 	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() {
+		return nil, ErrBadPath
+	}
 	items, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, err
@@ -196,6 +203,10 @@ func (s *Store) Mkdir(rel string) error {
 	full, err := s.resolve(rel)
 	if err != nil {
 		return err
+	}
+	// A file with the same name blocks the folder; report it as a conflict.
+	if info, err := os.Stat(full); err == nil && !info.IsDir() {
+		return ErrExists
 	}
 	return os.MkdirAll(full, dirPerm)
 }

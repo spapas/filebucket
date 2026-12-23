@@ -9,6 +9,7 @@ import (
 const (
 	maxHits      = 200
 	maxGrepBytes = 1 << 20
+	maxScanned   = 32 << 20
 	snippetLen   = 160
 )
 
@@ -29,11 +30,13 @@ func (s *Store) Search(query string) []Hit {
 		return []Hit{}
 	}
 	hits := []Hit{}
+	var scanned int64
 	filepath.WalkDir(s.root, func(full string, d os.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
-		if len(hits) >= maxHits {
+		// Cap reads so a query on a big tree cannot burn CPU forever.
+		if len(hits) >= maxHits || scanned >= maxScanned {
 			return filepath.SkipAll
 		}
 		if strings.HasPrefix(d.Name(), tmpPrefix) {
@@ -43,6 +46,10 @@ func (s *Store) Search(query string) []Hit {
 			return nil
 		}
 		if d.IsDir() {
+			return nil
+		}
+		// Never follow symlinks: target may live outside the root.
+		if d.Type()&os.ModeSymlink != 0 {
 			return nil
 		}
 		rel, err := filepath.Rel(s.root, full)
@@ -61,6 +68,7 @@ func (s *Store) Search(query string) []Hit {
 		if err != nil || info.Size() > maxGrepBytes {
 			return nil
 		}
+		scanned += info.Size()
 		if line, text, ok := grepFile(full, q); ok {
 			hits = append(hits, Hit{Path: rel, Cat: cat.String(), Kind: "content", Line: line, Text: text})
 		}
@@ -84,7 +92,8 @@ func grepFile(full, q string) (int, string, bool) {
 			continue
 		}
 		if len(trimmed) > snippetLen {
-			trimmed = trimmed[:snippetLen] + "…"
+			// Slice by rune so multi-byte characters stay valid UTF-8.
+			trimmed = string([]rune(trimmed)[:snippetLen]) + "…"
 		}
 		return i + 1, trimmed, true
 	}

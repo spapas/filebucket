@@ -89,6 +89,48 @@ func TestSaveTextOnlyTextFiles(t *testing.T) {
 	}
 }
 
+func TestListFileIsBadPath(t *testing.T) {
+	st := newTestStore(t)
+	os.WriteFile(filepath.Join(st.Root(), "a.txt"), []byte("x"), 0o644)
+	if _, err := st.List("a.txt"); !errors.Is(err, ErrBadPath) {
+		t.Fatalf("List(file) = %v, want ErrBadPath", err)
+	}
+}
+
+func TestMkdirOverFileConflicts(t *testing.T) {
+	st := newTestStore(t)
+	os.WriteFile(filepath.Join(st.Root(), "a.txt"), []byte("x"), 0o644)
+	if err := st.Mkdir("a.txt"); !errors.Is(err, ErrExists) {
+		t.Fatalf("Mkdir(file) = %v, want ErrExists", err)
+	}
+}
+
+func TestRenameIntoMissingParent(t *testing.T) {
+	st := newTestStore(t)
+	os.WriteFile(filepath.Join(st.Root(), "a.txt"), []byte("x"), 0o644)
+	if err := st.Rename("a.txt", "nope/b.txt"); err == nil {
+		t.Fatalf("rename into missing parent succeeded")
+	}
+}
+
+func TestSearchSkipsSymlinkOutsideRoot(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "data")
+	outside := filepath.Join(base, "outside.txt")
+	os.Mkdir(root, 0o755)
+	os.WriteFile(outside, []byte("needle\n"), 0o644)
+	if err := os.Symlink(outside, filepath.Join(root, "leak.txt")); err != nil {
+		t.Skipf("symlink not permitted: %v", err)
+	}
+	st, err := NewStore(root, 64<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hits := st.Search("needle"); len(hits) != 0 {
+		t.Fatalf("search followed symlink: %+v", hits)
+	}
+}
+
 func TestUploadSanitizesName(t *testing.T) {
 	st := newTestStore(t)
 	p, err := st.Upload("sub", "../../evil.txt", strings.NewReader("data"))

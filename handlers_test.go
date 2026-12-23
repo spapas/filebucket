@@ -119,3 +119,79 @@ func TestTraversalReturns400(t *testing.T) {
 		t.Fatalf("status = %d, want 400", rec.Code)
 	}
 }
+
+func TestUploadTooLargeReturns413(t *testing.T) {
+	st, err := NewStore(t.TempDir(), 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := newRouter(st)
+
+	body := &bytes.Buffer{}
+	mw := multipart.NewWriter(body)
+	fw, _ := mw.CreateFormFile("file", "big.bin")
+	fw.Write([]byte(strings.Repeat("x", 64)))
+	mw.Close()
+
+	req := httptest.NewRequest("POST", "/api/upload", body)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d, want 413", rec.Code)
+	}
+}
+
+func TestOversizedJSONReturns413(t *testing.T) {
+	_, h := newTestServer(t)
+	big := strings.Repeat("x", maxJSONBytes+1)
+	req := httptest.NewRequest("POST", "/api/mkdir", strings.NewReader(`{"path":"`+big+`"}`))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d, want 413", rec.Code)
+	}
+}
+
+func TestRenameConflictReturns409(t *testing.T) {
+	st, h := newTestServer(t)
+	os.WriteFile(filepath.Join(st.Root(), "a.txt"), []byte("a"), 0o644)
+	os.WriteFile(filepath.Join(st.Root(), "b.txt"), []byte("b"), 0o644)
+	req := httptest.NewRequest("POST", "/api/rename", strings.NewReader(`{"from":"a.txt","to":"b.txt"}`))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409", rec.Code)
+	}
+}
+
+func TestDownloadFilenameUnicode(t *testing.T) {
+	st, h := newTestServer(t)
+	name := "σημείωση.txt"
+	os.WriteFile(filepath.Join(st.Root(), name), []byte("hi"), 0o644)
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/files?path="+url.QueryEscape(name)+"&download=1", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	cd := rec.Header().Get("Content-Disposition")
+	if !strings.HasPrefix(cd, "attachment") || strings.ContainsAny(cd, "\r\n") {
+		t.Fatalf("bad Content-Disposition: %q", cd)
+	}
+}
+
+func TestUIHeaders(t *testing.T) {
+	_, h := newTestServer(t)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	if rec.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("missing nosniff header")
+	}
+	if !strings.Contains(rec.Header().Get("Content-Security-Policy"), "object-src 'none'") {
+		t.Fatalf("missing UI CSP header")
+	}
+}
