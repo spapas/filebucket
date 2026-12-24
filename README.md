@@ -34,6 +34,59 @@ docker compose up -d --build
 
 `FROM scratch`, static binary, no shell, runs as uid 65532.
 
+## Deploy (home server + Cloudflare)
+
+There is no auth in the app itself. Expose it only through Cloudflare
+Tunnel with an Access policy, or over LAN only.
+
+1. Copy the repo to the server and start it:
+
+```sh
+cd filebucket
+mkdir -p data
+sudo chown -R 65532:65532 data
+docker compose up -d --build
+curl http://localhost:8080/api/list   # []
+```
+
+Put files in `./data` (or whatever the bind mount points to). Backups are
+a plain copy of that folder.
+
+2. Cloudflare Tunnel on the host:
+
+```sh
+cloudflared tunnel login
+cloudflared tunnel create filebucket
+cloudflared tunnel route dns filebucket files.example.com
+```
+
+`~/.cloudflared/config.yml`:
+
+```yaml
+tunnel: filebucket
+credentials-file: /home/USER/.cloudflared/<tunnel-id>.json
+ingress:
+  - hostname: files.example.com
+    service: http://localhost:8080
+  - service: http_status:404
+```
+
+```sh
+sudo cloudflared service install
+```
+
+Or create a dashboard-managed tunnel: Public Hostname
+`files.example.com` → Service `HTTP` → `localhost:8080`.
+
+3. In Cloudflare Zero Trust → Access → Applications, add a self-hosted
+app for `files.example.com` with an allow policy (emails), so only you
+can reach it. DNS-only / tunnel without Access leaves the bucket public.
+
+4. Optional: keep the port off the LAN by changing compose to
+`"127.0.0.1:8080:8080"`. If `cloudflared` runs as another container
+instead of on the host, attach both to the same Docker network and point
+the tunnel at `http://filebucket:8080`.
+
 ## Footprint
 
 Measured on Docker Desktop (Windows), idle after start:
