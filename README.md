@@ -34,6 +34,15 @@ docker compose up -d --build
 
 `FROM scratch`, static binary, no shell, runs as uid 65532.
 
+## Footprint
+
+Measured on Docker Desktop (Windows), idle after start:
+
+- Image: **10.9 MB**
+- RAM: **2.3 MiB**
+- CPU idle: 0%
+- Binary: ~8 MB (Windows), ~7 MB (Linux)
+
 ## Tests
 
 ```sh
