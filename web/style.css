@@ -94,7 +94,38 @@ tbody tr:hover { background: #fafaf8; }
 }
 #edText { font: 14px/1.5 ui-monospace, Consolas, monospace; resize: none; }
 #edPrev[hidden], #edText[hidden] { display: none; }
+/* Mobile: rows become cards, actions sit below the name, 36px targets. */
 @media (max-width: 700px) {
-  .num { display: none; }
-  .panes.split { grid-template-columns: 1fr; }
+  header { flex-wrap: wrap; padding: 8px 10px; }
+  #q { order: 3; flex: 1 1 100%; max-width: none; }
+  main { padding: 10px; }
+  #list, #list tbody, #list tr, #list td { display: block; width: 100%; }
+  #list { border: 0; background: transparent; border-radius: 0; }
+  #list thead { display: none; }
+  #list tr {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    margin-bottom: 8px;
+    padding: 4px 0 8px;
+  }
+  #list td { border: 0; padding: 4px 12px; text-align: left; }
+  #list td:first-child { padding-top: 8px; }
+  .name { display: inline-block; padding: 4px 0; font-size: 16px; }
+  .acts { white-space: normal; text-align: left; padding-top: 4px; }
+  .acts a, .acts button {
+    display: inline-block;
+    font-size: 14px;
+    min-height: 36px;
+    line-height: 24px;
+    padding: 6px 10px;
+    margin: 4px 4px 0 0;
+    border-color: var(--line);
+    color: var(--text);
+  }
+  button { min-height: 36px; }
+  .bar { flex-wrap: wrap; }
+  #edTitle { flex: 1 1 100%; order: -1; overflow-wrap: anywhere; }
+  .panes { height: calc(100vh - 190px); }
+  .panes.split { grid-template-columns: 1fr; grid-template-rows: 1fr 1fr; }
 }
