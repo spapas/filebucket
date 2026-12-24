@@ -181,6 +181,15 @@ func TestDownloadFilenameUnicode(t *testing.T) {
 	}
 }
 
+func TestServiceWorkerServed(t *testing.T) {
+	_, h := newTestServer(t)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/sw.js", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+}
+
 func TestUIHeaders(t *testing.T) {
 	_, h := newTestServer(t)
 	rec := httptest.NewRecorder()

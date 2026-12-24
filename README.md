@@ -12,6 +12,9 @@ database, no auth. Put Cloudflare in front for access control.
   origin) so it cannot call the app API.
 - Search filenames and contents of text/markdown/html files (on-demand walk,
   no index).
+- Mobile card layout and PWA manifest; add to home screen for standalone
+  mode. A service worker caches the app shell so the UI opens offline;
+  file listing and edits still need the network.
 
 ## Run
 
