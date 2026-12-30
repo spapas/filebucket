@@ -9,6 +9,8 @@ database, no auth. Put Cloudflare in front for access control.
 
 ![Markdown editor with preview in Greek](screenshots/editor.png)
 
+![Dark mode](screenshots/dark.png)
+
 <img src="screenshots/mobile.png" alt="Mobile card layout" width="300">
 
 ## Features

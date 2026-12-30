@@ -146,6 +146,8 @@ function setTheme(theme, persist) {
   if (persist) setPref(PREF_KEYS.theme, theme);
   const btn = $("#theme");
   if (btn) btn.textContent = theme === "dark" ? "☀" : "☾";
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.content = theme === "dark" ? "#0f1117" : "#2563eb";
 }
 
 // ---- browsing ------------------------------------------------------------
@@ -230,8 +232,8 @@ function renderRows(entries) {
   const empty = $("#empty");
   empty.textContent = t("empty");
   empty.hidden = sorted.length > 0;
-  $("#list").hidden = showGrid;
-  $("#grid").hidden = !showGrid;
+  $("#list").hidden = showGrid || sorted.length === 0;
+  $("#grid").hidden = !showGrid || sorted.length === 0;
 
   $("#rows").innerHTML = sorted.map((e) => {
     const icon = e.dir ? "📁 " : (e.cat === "image" ? "🖼️ " : "📄 ");
@@ -348,7 +350,7 @@ function renderTrash(items) {
   const empty = $("#empty");
   empty.textContent = t("trashEmpty");
   empty.hidden = items.length > 0;
-  $("#list").hidden = false;
+  $("#list").hidden = items.length === 0;
   $("#grid").hidden = true;
   $("#grid").innerHTML = "";
   $("#thDate").textContent = t("deleted");
@@ -683,7 +685,7 @@ async function runSearch(q) {
     return;
   }
   showBrowse();
-  $("#list").hidden = false;
+  $("#list").hidden = hits.length === 0;
   $("#grid").hidden = true;
   $("#grid").innerHTML = "";
   const empty = $("#empty");
