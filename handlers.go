@@ -2,9 +2,11 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"embed"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"log"
@@ -13,6 +15,7 @@ import (
 	"os"
 	"path"
 	"runtime/debug"
+	"strings"
 
 	"github.com/yuin/goldmark"
 )
@@ -41,7 +44,7 @@ func newRouterCfg(st *Store, cfg routerConfig) http.Handler {
 	if err != nil {
 		log.Fatalf("embed: %v", err)
 	}
-	mux.Handle("GET /", uiHeaders(http.FileServerFS(sub)))
+	mux.Handle("GET /", uiHeaders(newUIHandler(sub)))
 
 	mux.HandleFunc("GET /api/list", a.list)
 	mux.HandleFunc("GET /api/search", a.search)
@@ -105,8 +108,45 @@ func uiHeaders(next http.Handler) http.Handler {
 		h := w.Header()
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Referrer-Policy", "no-referrer")
+		h.Set("Cache-Control", "no-cache")
 		h.Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-src 'self' about:; object-src 'none'; base-uri 'none'; form-action 'none'")
 		next.ServeHTTP(w, r)
+	})
+}
+
+// newUIHandler versions asset URLs in index.html so a stale cached app.js
+// can never be mixed with a fresh index after a deploy.
+func newUIHandler(sub fs.FS) http.Handler {
+	assets := []string{"style.css", "i18n.js", "app.js", "manifest.json", "icon.svg"}
+	hash := sha256.New()
+	for _, name := range assets {
+		b, err := fs.ReadFile(sub, name)
+		if err != nil {
+			log.Fatalf("embed %s: %v", name, err)
+		}
+		hash.Write(b)
+	}
+	tag := fmt.Sprintf("%x", hash.Sum(nil)[:6])
+	indexHTML, err := fs.ReadFile(sub, "index.html")
+	if err != nil {
+		log.Fatalf("embed index: %v", err)
+	}
+	repl := strings.NewReplacer(
+		`href="/style.css"`, `href="/style.css?v=`+tag+`"`,
+		`href="/manifest.json"`, `href="/manifest.json?v=`+tag+`"`,
+		`href="/icon.svg"`, `href="/icon.svg?v=`+tag+`"`,
+		`src="/i18n.js"`, `src="/i18n.js?v=`+tag+`"`,
+		`src="/app.js"`, `src="/app.js?v=`+tag+`"`,
+	)
+	page := []byte(repl.Replace(string(indexHTML)))
+	files := http.FileServerFS(sub)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" || r.URL.Path == "/index.html" {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Write(page)
+			return
+		}
+		files.ServeHTTP(w, r)
 	})
 }
 

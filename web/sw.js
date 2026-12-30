@@ -1,13 +1,28 @@
 "use strict";
 
 // App shell cache: lets the UI open offline. /api and /files stay online.
-const CACHE = "filebucket-v3";
-const SHELL = ["/", "/style.css", "/i18n.js", "/app.js", "/manifest.json", "/icon.svg"];
+const CACHE = "filebucket-v4";
+
+async function cacheShell() {
+  const cache = await caches.open(CACHE);
+  const indexRes = await fetch("/", { cache: "no-store" });
+  if (!indexRes.ok) {
+    return;
+  }
+  await cache.put("/", indexRes.clone());
+  const html = await indexRes.text();
+  const re = /(?:src|href)="(\/[^"#]*\.(?:css|js|svg|json)(?:\?[^"]*)?)"/g;
+  for (const m of html.matchAll(re)) {
+    const res = await fetch(m[1], { cache: "no-store" });
+    if (res.ok) {
+      await cache.put(m[1], res);
+    }
+  }
+}
 
 self.addEventListener("install", (ev) => {
   ev.waitUntil(
-    caches.open(CACHE)
-      .then((c) => c.addAll(SHELL))
+    cacheShell()
       .then(() => self.skipWaiting())
   );
 });
@@ -27,17 +42,21 @@ self.addEventListener("fetch", (ev) => {
   if (url.origin !== location.origin) return;
   if (url.pathname.startsWith("/api/") || url.pathname === "/files" || url.pathname === "/healthz") return;
 
-  // Stale-while-revalidate: cached shell replies immediately, background
-  // fetch updates the cache so deploys need no manual cache bump.
-  const network = fetch(req).then((res) => {
-    if (res.ok) {
-      const copy = res.clone();
-      caches.open(CACHE).then((c) => c.put(req, copy));
-    }
-    return res;
-  });
-  ev.waitUntil(network.then(() => {}).catch(() => {}));
+  // Network-first keeps online clients on one consistent version; the cache
+  // only serves when offline.
   ev.respondWith(
-    caches.match(req).then((hit) => hit || network).catch(() => caches.match("/"))
+    fetch(req, { cache: "no-store" }).then((res) => {
+      if (res.ok) {
+        const copy = res.clone();
+        caches.open(CACHE).then((c) => c.put(req, copy));
+      }
+      return res;
+    }).catch(() =>
+      caches.match(req).then((hit) => {
+        if (hit) return hit;
+        if (req.mode === "navigate") return caches.match("/");
+        return new Response("", { status: 504 });
+      })
+    )
   );
 });

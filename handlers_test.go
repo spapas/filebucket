@@ -339,4 +339,10 @@ func TestUIHeaders(t *testing.T) {
 	if !strings.Contains(rec.Header().Get("Content-Security-Policy"), "default-src 'self'") {
 		t.Fatalf("missing default-src in UI CSP header")
 	}
+	if rec.Header().Get("Cache-Control") != "no-cache" {
+		t.Fatalf("missing no-cache header")
+	}
+	if !strings.Contains(rec.Body.String(), `src="/app.js?v=`) || !strings.Contains(rec.Body.String(), `href="/style.css?v=`) {
+		t.Fatalf("assets are not versioned: %s", rec.Body.String())
+	}
 }
