@@ -14,15 +14,24 @@ database, no auth. Put Cloudflare in front for access control.
 ## Features
 
 - Browse, create, rename, delete folders; upload (streamed to disk) and
-  download files.
+  download files. Folder paths live in the URL (`?path=Documents`) so reload,
+  deep links and browser back/forward work.
+- Soft delete to a trash folder with restore, permanent delete and empty
+  trash.
+- Download a folder or selected items as a streamed ZIP archive.
 - Edit `.txt` and `.md` in the browser; markdown preview rendered server-side.
-- Open `.html` and images in a new tab. HTML runs in a CSP sandbox (opaque
-  origin) so it cannot call the app API.
+  Saves detect concurrent changes and unsaved drafts are kept locally.
+- Open `.html`, images, PDF, audio and video in a new tab. HTML runs in a CSP
+  sandbox (opaque origin) so it cannot call the app API.
 - Search filenames and contents of text/markdown/html files (on-demand walk,
-  no index).
+  no index). Operators: `ext:md`, `in:Documents`, `size:>1mb`, with match
+  highlighting.
+- Drag files or whole folders onto the page to upload; upload progress and
+  overwrite confirmation. Drag rows onto folders to move them.
+- Dark mode, list/grid gallery with image thumbnails, sorting and multi-select.
 - UI in 10 languages: English, Ελληνικά, Deutsch, Français, Español, Italiano,
   Português, Русский, 中文, 日本語. Auto-detects the browser language; the
-  header picker saves the choice locally.
+  header picker saves the choice locally. API errors are localized too.
 - Mobile card layout and PWA manifest; add to home screen for standalone
   mode. A service worker caches the app shell so the UI opens offline;
   file listing and edits still need the network.
@@ -38,6 +47,7 @@ BUCKET_ROOT=./data go run .
 | `BUCKET_ROOT` | `data` | folder to serve |
 | `BUCKET_ADDR` | `:8080` | listen address |
 | `BUCKET_MAX_MB` | `1024` | max upload size |
+| `BUCKET_READONLY` | off | set `1` to reject all writes |
 
 ## Docker
 

@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func newTestStore(t *testing.T) *Store {
@@ -161,5 +162,148 @@ func TestSearchNameAndContent(t *testing.T) {
 	nameHits := st.Search("ALPHA")
 	if len(nameHits) != 1 || nameHits[0].Kind != "name" {
 		t.Fatalf("unexpected name hits: %+v", nameHits)
+	}
+}
+
+func TestSearchSnippetMultibyte(t *testing.T) {
+	st := newTestStore(t)
+	line := "needle " + strings.Repeat("α", 100)
+	os.WriteFile(filepath.Join(st.Root(), "note.md"), []byte(line+"\n"), 0o644)
+
+	hits := st.Search("needle")
+	if len(hits) != 1 {
+		t.Fatalf("hits = %+v, want 1", hits)
+	}
+	if !utf8.ValidString(hits[0].Text) || !strings.Contains(hits[0].Text, "needle") {
+		t.Fatalf("bad snippet: %q", hits[0].Text)
+	}
+
+	longLine := "needle " + strings.Repeat("x", 300)
+	os.WriteFile(filepath.Join(st.Root(), "long.txt"), []byte(longLine+"\n"), 0o644)
+	hits = st.Search("needle")
+	if len(hits) != 2 {
+		t.Fatalf("hits = %+v, want 2", hits)
+	}
+	for _, h := range hits {
+		if h.Path == "long.txt" {
+			if !strings.HasSuffix(h.Text, "…") || len([]rune(h.Text)) != snippetLen+1 {
+				t.Fatalf("snippet: %q", h.Text)
+			}
+		}
+	}
+}
+
+func TestSearchFilters(t *testing.T) {
+	st := newTestStore(t)
+	os.MkdirAll(filepath.Join(st.Root(), "docs"), 0o755)
+	os.WriteFile(filepath.Join(st.Root(), "docs", "a.md"), []byte("hello world\n"), 0o644)
+	os.WriteFile(filepath.Join(st.Root(), "docs", "b.txt"), []byte(strings.Repeat("x", 2048)), 0o644)
+	os.MkdirAll(filepath.Join(st.Root(), "other"), 0o755)
+	os.WriteFile(filepath.Join(st.Root(), "other", "c.md"), []byte("hello world\n"), 0o644)
+
+	hits := st.Search("ext:md in:DOCS hello")
+	if len(hits) != 1 || hits[0].Path != "docs/a.md" {
+		t.Fatalf("filtered hits = %+v", hits)
+	}
+	hits = st.Search("ext:txt size:>1kb")
+	if len(hits) != 1 || hits[0].Path != "docs/b.txt" || hits[0].Kind != "name" {
+		t.Fatalf("size hits = %+v", hits)
+	}
+	hits = st.Search("ext:md,html")
+	if len(hits) != 2 {
+		t.Fatalf("multi-ext hits = %+v", hits)
+	}
+	if hits := st.Search("ext:md size:>1tb"); len(hits) != 0 {
+		t.Fatalf("big size hits = %+v", hits)
+	}
+}
+
+func TestDeleteTrashRestorePurge(t *testing.T) {
+	st := newTestStore(t)
+	os.MkdirAll(filepath.Join(st.Root(), "docs"), 0o755)
+	os.WriteFile(filepath.Join(st.Root(), "docs", "a.md"), []byte("needle\n"), 0o644)
+
+	if err := st.Delete("docs"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(st.Root(), "docs")); !os.IsNotExist(err) {
+		t.Fatalf("docs still exists")
+	}
+	if _, err := st.List(".fb-trash"); !errors.Is(err, ErrBadPath) {
+		t.Fatalf("trash list = %v, want ErrBadPath", err)
+	}
+	if _, err := st.List(""); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := st.Trash()
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("trash = %+v, %v", entries, err)
+	}
+	if entries[0].Path != "docs" || !entries[0].Dir || entries[0].Deleted == 0 {
+		t.Fatalf("trash entry = %+v", entries[0])
+	}
+	if hits := st.Search("needle"); len(hits) != 0 {
+		t.Fatalf("search found trashed file: %+v", hits)
+	}
+
+	if err := st.Restore(entries[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(filepath.Join(st.Root(), "docs", "a.md")); err != nil || string(b) != "needle\n" {
+		t.Fatalf("restored file = %q, %v", b, err)
+	}
+	if left, err := st.Trash(); err != nil || len(left) != 0 {
+		t.Fatalf("trash after restore = %+v, %v", left, err)
+	}
+
+	if err := st.Delete("docs"); err != nil {
+		t.Fatal(err)
+	}
+	entries, _ = st.Trash()
+	if err := st.Purge(entries[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if left, _ := st.Trash(); len(left) != 0 {
+		t.Fatalf("trash after purge = %+v", left)
+	}
+
+	os.MkdirAll(filepath.Join(st.Root(), "docs"), 0o755)
+	if err := st.Delete("docs"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.EmptyTrash(); err != nil {
+		t.Fatal(err)
+	}
+	if left, _ := st.Trash(); len(left) != 0 {
+		t.Fatalf("trash after empty = %+v", left)
+	}
+}
+
+func TestSaveTextIfConflict(t *testing.T) {
+	st := newTestStore(t)
+	os.WriteFile(filepath.Join(st.Root(), "note.txt"), []byte("old"), 0o644)
+
+	_, etag, err := st.ReadTextMeta("note.txt")
+	if err != nil || etag == "" {
+		t.Fatalf("meta etag = %q, %v", etag, err)
+	}
+	if _, err := st.SaveTextIf("note.txt", "newer", "stale"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("stale save = %v, want ErrConflict", err)
+	}
+	next, err := st.SaveTextIf("note.txt", "newer", etag)
+	if err != nil || next == "" || next == etag {
+		t.Fatalf("fresh save = %q, %v", next, err)
+	}
+	if _, err := st.SaveTextIf("note.txt", "again", etag); !errors.Is(err, ErrConflict) {
+		t.Fatalf("old etag save = %v, want ErrConflict", err)
+	}
+}
+
+func TestCategoryMedia(t *testing.T) {
+	cases := map[string]string{"a.pdf": "pdf", "b.mp3": "audio", "c.mp4": "video"}
+	for name, want := range cases {
+		if got := category(name).String(); got != want {
+			t.Errorf("category(%q) = %q, want %q", name, got, want)
+		}
 	}
 }

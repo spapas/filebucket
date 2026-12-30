@@ -1,6 +1,7 @@
 package main
 
 import (
+	"archive/zip"
 	"bytes"
 	"encoding/json"
 	"io"
@@ -94,6 +95,138 @@ func TestTextHandlers(t *testing.T) {
 	json.Unmarshal(rec.Body.Bytes(), &out)
 	if out.Text != "new" {
 		t.Fatalf("text = %q, want new", out.Text)
+	}
+}
+
+func TestTextConflictHandler(t *testing.T) {
+	st, h := newTestServer(t)
+	os.WriteFile(filepath.Join(st.Root(), "a.txt"), []byte("old"), 0o644)
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/api/text?path=a.txt", nil))
+	var got struct{ Text, ETag string }
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.ETag == "" {
+		t.Fatal("missing etag")
+	}
+
+	req := httptest.NewRequest("PUT", "/api/text?path=a.txt", strings.NewReader("new"))
+	req.Header.Set("If-Match", "stale")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("stale save = %d, want 409", rec.Code)
+	}
+
+	req = httptest.NewRequest("PUT", "/api/text?path=a.txt", strings.NewReader("new"))
+	req.Header.Set("If-Match", got.ETag)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("fresh save = %d, body=%s", rec.Code, rec.Body)
+	}
+}
+
+func TestTrashHandlers(t *testing.T) {
+	st, h := newTestServer(t)
+	os.WriteFile(filepath.Join(st.Root(), "a.txt"), []byte("hi"), 0o644)
+
+	post := func(path, body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("POST", path, strings.NewReader(body)))
+		return rec
+	}
+	if rec := post("/api/delete", `{"path":"a.txt"}`); rec.Code != http.StatusOK {
+		t.Fatalf("delete = %d", rec.Code)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/api/trash", nil))
+	var entries []TrashEntry
+	if err := json.Unmarshal(rec.Body.Bytes(), &entries); err != nil || len(entries) != 1 {
+		t.Fatalf("trash = %+v, %v", entries, err)
+	}
+	if rec := post("/api/restore", `{"id":"`+entries[0].ID+`"}`); rec.Code != http.StatusOK {
+		t.Fatalf("restore = %d", rec.Code)
+	}
+	if _, err := os.Stat(filepath.Join(st.Root(), "a.txt")); err != nil {
+		t.Fatalf("restored file missing: %v", err)
+	}
+	if rec := post("/api/delete", `{"path":"a.txt"}`); rec.Code != http.StatusOK {
+		t.Fatalf("delete again = %d", rec.Code)
+	}
+	if rec := post("/api/trash/empty", ``); rec.Code != http.StatusOK {
+		t.Fatalf("empty trash = %d", rec.Code)
+	}
+}
+
+func TestZipHandler(t *testing.T) {
+	st, h := newTestServer(t)
+	os.MkdirAll(filepath.Join(st.Root(), "docs", "sub"), 0o755)
+	os.WriteFile(filepath.Join(st.Root(), "docs", "a.md"), []byte("hello"), 0o644)
+	os.WriteFile(filepath.Join(st.Root(), "docs", "sub", "b.txt"), []byte("world"), 0o644)
+	os.WriteFile(filepath.Join(st.Root(), "docs", ".fb-secret"), []byte("nope"), 0o644)
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/api/zip?path=docs", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("zip status = %d, body=%s", rec.Code, rec.Body)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "application/zip" {
+		t.Fatalf("content-type = %q", ct)
+	}
+	if !strings.Contains(rec.Header().Get("Content-Disposition"), "attachment") {
+		t.Fatalf("content-disposition = %q", rec.Header().Get("Content-Disposition"))
+	}
+	zr, err := zip.NewReader(bytes.NewReader(rec.Body.Bytes()), int64(rec.Body.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := map[string]bool{}
+	for _, f := range zr.File {
+		names[f.Name] = true
+	}
+	if !names["docs/a.md"] || !names["docs/sub/b.txt"] || names["docs/.fb-secret"] {
+		t.Fatalf("zip names = %+v", names)
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/api/zip?path=..%2F..", nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("bad zip path = %d, want 400", rec.Code)
+	}
+}
+
+func TestHealthz(t *testing.T) {
+	_, h := newTestServer(t)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/healthz", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("health status = %d", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), `"status":"ok"`) {
+		t.Fatalf("health body = %s", rec.Body)
+	}
+}
+
+func TestReadOnlyMode(t *testing.T) {
+	st := newTestStore(t)
+	h := newRouterCfg(st, routerConfig{ReadOnly: true})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("PUT", "/api/text?path=a.txt", strings.NewReader("x")))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("write in read-only = %d, want 403", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/api/render", strings.NewReader("# hi")))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("render in read-only = %d, want 200", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/api/list", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list in read-only = %d, want 200", rec.Code)
 	}
 }
 
@@ -202,5 +335,8 @@ func TestUIHeaders(t *testing.T) {
 	}
 	if !strings.Contains(rec.Header().Get("Content-Security-Policy"), "object-src 'none'") {
 		t.Fatalf("missing UI CSP header")
+	}
+	if !strings.Contains(rec.Header().Get("Content-Security-Policy"), "default-src 'self'") {
+		t.Fatalf("missing default-src in UI CSP header")
 	}
 }

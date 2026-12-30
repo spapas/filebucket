@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"runtime/debug"
 
 	"github.com/yuin/goldmark"
 )
@@ -24,7 +25,15 @@ type api struct {
 	md    goldmark.Markdown
 }
 
+type routerConfig struct {
+	ReadOnly bool
+}
+
 func newRouter(st *Store) http.Handler {
+	return newRouterCfg(st, routerConfig{})
+}
+
+func newRouterCfg(st *Store, cfg routerConfig) http.Handler {
 	a := &api{store: st, md: goldmark.New()}
 	mux := http.NewServeMux()
 
@@ -37,13 +46,32 @@ func newRouter(st *Store) http.Handler {
 	mux.HandleFunc("GET /api/list", a.list)
 	mux.HandleFunc("GET /api/search", a.search)
 	mux.HandleFunc("GET /api/text", a.readText)
-	mux.HandleFunc("PUT /api/text", a.saveText)
-	mux.HandleFunc("POST /api/mkdir", a.mkdir)
-	mux.HandleFunc("POST /api/upload", a.upload)
-	mux.HandleFunc("POST /api/delete", a.remove)
-	mux.HandleFunc("POST /api/rename", a.rename)
+	mux.HandleFunc("GET /api/trash", a.trash)
+	mux.HandleFunc("GET /api/zip", a.zip)
 	mux.HandleFunc("POST /api/render", a.render)
 	mux.HandleFunc("GET /files", a.file)
+	mux.HandleFunc("GET /healthz", a.health)
+
+	if cfg.ReadOnly {
+		readOnly := func(w http.ResponseWriter, r *http.Request) { fail(w, ErrReadOnly) }
+		mux.HandleFunc("PUT /api/text", readOnly)
+		mux.HandleFunc("POST /api/mkdir", readOnly)
+		mux.HandleFunc("POST /api/upload", readOnly)
+		mux.HandleFunc("POST /api/delete", readOnly)
+		mux.HandleFunc("POST /api/rename", readOnly)
+		mux.HandleFunc("POST /api/restore", readOnly)
+		mux.HandleFunc("POST /api/trash/purge", readOnly)
+		mux.HandleFunc("POST /api/trash/empty", readOnly)
+	} else {
+		mux.HandleFunc("PUT /api/text", a.saveText)
+		mux.HandleFunc("POST /api/mkdir", a.mkdir)
+		mux.HandleFunc("POST /api/upload", a.upload)
+		mux.HandleFunc("POST /api/delete", a.remove)
+		mux.HandleFunc("POST /api/rename", a.rename)
+		mux.HandleFunc("POST /api/restore", a.restore)
+		mux.HandleFunc("POST /api/trash/purge", a.purge)
+		mux.HandleFunc("POST /api/trash/empty", a.emptyTrash)
+	}
 
 	return logReq(mux)
 }
@@ -77,7 +105,7 @@ func uiHeaders(next http.Handler) http.Handler {
 		h := w.Header()
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Referrer-Policy", "no-referrer")
-		h.Set("Content-Security-Policy", "object-src 'none'; base-uri 'none'; form-action 'none'")
+		h.Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-src 'self' about:; object-src 'none'; base-uri 'none'; form-action 'none'")
 		next.ServeHTTP(w, r)
 	})
 }
@@ -116,10 +144,12 @@ func fail(w http.ResponseWriter, err error) {
 		status, msg = http.StatusBadRequest, err.Error()
 	case errors.Is(err, ErrNotFound):
 		status, msg = http.StatusNotFound, err.Error()
-	case errors.Is(err, ErrExists):
+	case errors.Is(err, ErrExists), errors.Is(err, ErrConflict):
 		status, msg = http.StatusConflict, err.Error()
 	case errors.Is(err, ErrTooBig), errors.As(err, &maxErr):
 		status, msg = http.StatusRequestEntityTooLarge, ErrTooBig.Error()
+	case errors.Is(err, ErrReadOnly):
+		status, msg = http.StatusForbidden, err.Error()
 	case os.IsPermission(err):
 		status, msg = http.StatusForbidden, "forbidden"
 	case errors.Is(err, fs.ErrNotExist):
@@ -150,12 +180,12 @@ func (a *api) search(w http.ResponseWriter, r *http.Request) {
 
 func (a *api) readText(w http.ResponseWriter, r *http.Request) {
 	p := r.URL.Query().Get("path")
-	text, err := a.store.ReadText(p)
+	text, etag, err := a.store.ReadTextMeta(p)
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	writeJSON(w, map[string]string{"path": p, "text": text})
+	writeJSON(w, map[string]string{"path": p, "text": text, "etag": etag})
 }
 
 func (a *api) saveText(w http.ResponseWriter, r *http.Request) {
@@ -169,11 +199,12 @@ func (a *api) saveText(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p := r.URL.Query().Get("path")
-	if err := a.store.SaveText(p, string(body)); err != nil {
+	etag, err := a.store.SaveTextIf(p, string(body), r.Header.Get("If-Match"))
+	if err != nil {
 		fail(w, err)
 		return
 	}
-	writeJSON(w, map[string]string{"path": p})
+	writeJSON(w, map[string]string{"path": p, "etag": etag})
 }
 
 // render converts markdown from the request body to an HTML fragment.
@@ -225,6 +256,51 @@ func (a *api) remove(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]string{"path": in.Path})
 }
 
+func (a *api) trash(w http.ResponseWriter, r *http.Request) {
+	entries, err := a.store.Trash()
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, entries)
+}
+
+func (a *api) restore(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		ID string `json:"id"`
+	}
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	if err := a.store.Restore(in.ID); err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, map[string]string{"id": in.ID})
+}
+
+func (a *api) purge(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		ID string `json:"id"`
+	}
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	if err := a.store.Purge(in.ID); err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, map[string]string{"id": in.ID})
+}
+
+func (a *api) emptyTrash(w http.ResponseWriter, r *http.Request) {
+	if err := a.store.EmptyTrash(); err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, map[string]string{"status": "ok"})
+}
+
 func (a *api) rename(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		From string `json:"from"`
@@ -238,6 +314,59 @@ func (a *api) rename(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, map[string]string{"path": in.To})
+}
+
+func zipFilename(paths []string) string {
+	if len(paths) == 1 && paths[0] != "" {
+		if base := path.Base(paths[0]); base != "." && base != "/" {
+			return base + ".zip"
+		}
+	}
+	return "files.zip"
+}
+
+func (a *api) zip(w http.ResponseWriter, r *http.Request) {
+	paths := r.URL.Query()["path"]
+	items, err := a.store.prepareZip(paths)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	h := w.Header()
+	h.Set("Content-Type", "application/zip")
+	cd := mime.FormatMediaType("attachment", map[string]string{"filename": zipFilename(paths)})
+	if cd == "" {
+		cd = "attachment"
+	}
+	h.Set("Content-Disposition", cd)
+	if err := writeZip(w, items); err != nil {
+		log.Printf("zip: %v", err)
+	}
+}
+
+func buildVersion() string {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return "dev"
+	}
+	rev := ""
+	dirty := false
+	for _, s := range info.Settings {
+		if s.Key == "vcs.revision" && len(s.Value) >= 7 {
+			rev = s.Value[:7]
+		}
+		if s.Key == "vcs.modified" && s.Value == "true" {
+			dirty = true
+		}
+	}
+	if rev == "" || dirty {
+		return "dev"
+	}
+	return rev
+}
+
+func (a *api) health(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, map[string]string{"status": "ok", "version": buildVersion()})
 }
 
 // upload streams each multipart part straight to disk. Nothing is buffered

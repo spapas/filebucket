@@ -1,7 +1,7 @@
 "use strict";
 
 // App shell cache: lets the UI open offline. /api and /files stay online.
-const CACHE = "filebucket-v2";
+const CACHE = "filebucket-v3";
 const SHELL = ["/", "/style.css", "/i18n.js", "/app.js", "/manifest.json", "/icon.svg"];
 
 self.addEventListener("install", (ev) => {
@@ -25,19 +25,19 @@ self.addEventListener("fetch", (ev) => {
   if (req.method !== "GET") return;
   const url = new URL(req.url);
   if (url.origin !== location.origin) return;
-  if (url.pathname.startsWith("/api/") || url.pathname === "/files") return;
+  if (url.pathname.startsWith("/api/") || url.pathname === "/files" || url.pathname === "/healthz") return;
 
-  // Cache-first for the shell, falling back to the network and updating cache.
+  // Stale-while-revalidate: cached shell replies immediately, background
+  // fetch updates the cache so deploys need no manual cache bump.
+  const network = fetch(req).then((res) => {
+    if (res.ok) {
+      const copy = res.clone();
+      caches.open(CACHE).then((c) => c.put(req, copy));
+    }
+    return res;
+  });
+  ev.waitUntil(network.then(() => {}).catch(() => {}));
   ev.respondWith(
-    caches.match(req).then((hit) => {
-      if (hit) return hit;
-      return fetch(req).then((res) => {
-        if (res.ok) {
-          const copy = res.clone();
-          caches.open(CACHE).then((c) => c.put(req, copy));
-        }
-        return res;
-      }).catch(() => caches.match("/"));
-    })
+    caches.match(req).then((hit) => hit || network).catch(() => caches.match("/"))
   );
 });

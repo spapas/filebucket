@@ -8,21 +8,24 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 )
 
 // Config is read once from the environment at startup.
 type Config struct {
-	Root  string
-	Addr  string
-	MaxMB int64
+	Root     string
+	Addr     string
+	MaxMB    int64
+	ReadOnly bool
 }
 
 const (
 	envRoot         = "BUCKET_ROOT"
 	envAddr         = "BUCKET_ADDR"
 	envMaxMB        = "BUCKET_MAX_MB"
+	envReadOnly     = "BUCKET_READONLY"
 	defaultRoot     = "data"
 	defaultAddr     = ":8080"
 	defaultMaxMB    = 1024
@@ -34,9 +37,19 @@ const (
 
 func loadConfig() Config {
 	return Config{
-		Root:  envOr(envRoot, defaultRoot),
-		Addr:  envOr(envAddr, defaultAddr),
-		MaxMB: envInt(envMaxMB, defaultMaxMB),
+		Root:     envOr(envRoot, defaultRoot),
+		Addr:     envOr(envAddr, defaultAddr),
+		MaxMB:    envInt(envMaxMB, defaultMaxMB),
+		ReadOnly: envBool(envReadOnly),
+	}
+}
+
+func envBool(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -72,7 +85,7 @@ func main() {
 
 	srv := &http.Server{
 		Addr:              cfg.Addr,
-		Handler:           newRouter(store),
+		Handler:           newRouterCfg(store, routerConfig{ReadOnly: cfg.ReadOnly}),
 		ReadHeaderTimeout: headerTimeout,
 		IdleTimeout:       idleTimeout,
 		MaxHeaderBytes:    maxHeaderBytes,
