@@ -1,6 +1,7 @@
 "use strict";
 
 const $ = (s) => document.querySelector(s);
+const t = (key, vars) => window.i18n.t(key, vars);
 const state = { path: "", editing: null, search: "" };
 
 // ---- helpers -------------------------------------------------------------
@@ -70,7 +71,7 @@ function showBrowse() {
 
 function renderCrumbs(path) {
   const parts = path ? path.split("/") : [];
-  let html = `<a data-path="">root</a>`;
+  let html = `<a data-path="">${esc(t("root"))}</a>`;
   let acc = "";
   for (const part of parts) {
     acc = join(acc, part);
@@ -90,7 +91,7 @@ function renderRows(entries) {
     const icon = e.dir ? "📁 " : "";
     const name = `<a class="name" data-act="open" data-path="${esc(e.path)}" data-cat="${esc(e.cat || "")}" data-dir="${e.dir ? 1 : 0}">${icon}${esc(e.name)}</a>`;
     const acts = e.dir
-      ? `<button data-act="rename" data-path="${esc(e.path)}" data-name="${esc(e.name)}">Rename</button><button data-act="delete" data-path="${esc(e.path)}">Delete</button>`
+      ? `<button data-act="rename" data-path="${esc(e.path)}" data-name="${esc(e.name)}">${esc(t("rename"))}</button><button data-act="delete" data-path="${esc(e.path)}">${esc(t("del"))}</button>`
       : fileActions(e);
     return `<tr>
       <td>${name}</td>
@@ -104,14 +105,14 @@ function renderRows(entries) {
 function fileActions(e) {
   let html = "";
   if (e.cat === "text" || e.cat === "markdown") {
-    html += `<button data-act="edit" data-path="${esc(e.path)}" data-cat="${esc(e.cat)}">Edit</button>`;
+    html += `<button data-act="edit" data-path="${esc(e.path)}" data-cat="${esc(e.cat)}">${esc(t("edit"))}</button>`;
   }
   if (e.cat === "html" || e.cat === "image") {
-    html += `<a href="${fileURL(e.path)}" target="_blank" rel="noopener">Open</a>`;
+    html += `<a href="${fileURL(e.path)}" target="_blank" rel="noopener">${esc(t("open"))}</a>`;
   }
-  html += `<a href="${fileURL(e.path, true)}">Download</a>`;
-  html += `<button data-act="rename" data-path="${esc(e.path)}" data-name="${esc(e.name)}">Rename</button>`;
-  html += `<button data-act="delete" data-path="${esc(e.path)}">Delete</button>`;
+  html += `<a href="${fileURL(e.path, true)}">${esc(t("download"))}</a>`;
+  html += `<button data-act="rename" data-path="${esc(e.path)}" data-name="${esc(e.name)}">${esc(t("rename"))}</button>`;
+  html += `<button data-act="delete" data-path="${esc(e.path)}">${esc(t("del"))}</button>`;
   return html;
 }
 
@@ -149,7 +150,7 @@ function openFile(path, cat) {
 }
 
 async function renameEntry(path, name) {
-  const next = prompt("New name:", name);
+  const next = prompt(t("newNamePrompt"), name);
   if (!next || next === name) return;
   const to = join(parent(path), next.trim());
   try {
@@ -163,7 +164,7 @@ async function renameEntry(path, name) {
 }
 
 async function deleteEntry(path) {
-  if (!confirm(`Delete ${path}?`)) return;
+  if (!confirm(t("deleteConfirm", { path }))) return;
   try {
     await api("/api/delete", {
       method: "POST",
@@ -177,7 +178,7 @@ async function deleteEntry(path) {
 // ---- folder + upload -----------------------------------------------------
 
 async function makeFolder() {
-  const name = prompt("Folder name:");
+  const name = prompt(t("folderPrompt"));
   if (!name || !name.trim()) return;
   try {
     await api("/api/mkdir", {
@@ -193,7 +194,7 @@ async function uploadFiles(files) {
   if (!files.length) return;
   const fd = new FormData();
   for (const f of files) fd.append("file", f, f.name);
-  flash("Uploading " + files.length + " file(s)…");
+  flash(t("uploading", { n: files.length }));
   const btn = $("#pick");
   btn.disabled = true;
   try {
@@ -223,7 +224,7 @@ async function openEditor(path, cat) {
   $("#edPrev").hidden = true;
   $("#panes").classList.remove("split");
   $("#preview").hidden = cat !== "markdown";
-  $("#preview").textContent = "Preview";
+  $("#preview").textContent = t("preview");
   $("#browse").hidden = true;
   $("#editor").hidden = false;
   $("#edText").focus();
@@ -239,8 +240,8 @@ async function saveEditor() {
       body: $("#edText").value,
     });
     state.editing.saved = $("#edText").value;
-    btn.textContent = "Saved";
-    setTimeout(() => { btn.textContent = "Save"; }, 900);
+    btn.textContent = t("saved");
+    setTimeout(() => { btn.textContent = t("save"); }, 900);
   } catch (e) {
     flash(e.message);
   } finally {
@@ -256,7 +257,7 @@ async function togglePreview() {
     frame.hidden = true;
     $("#edText").hidden = false;
     $("#panes").classList.remove("split");
-    $("#preview").textContent = "Preview";
+    $("#preview").textContent = t("preview");
     return;
   }
   let html;
@@ -276,7 +277,7 @@ ${html}`;
   frame.hidden = false;
   $("#edText").hidden = false;
   $("#panes").classList.add("split");
-  $("#preview").textContent = "Close preview";
+  $("#preview").textContent = t("closePreview");
 }
 
 // ---- search --------------------------------------------------------------
@@ -298,7 +299,7 @@ async function runSearch(q) {
     return;
   }
   showBrowse();
-  $("#crumbs").innerHTML = `Search: <strong>${esc(q)}</strong> — ${hits.length} hit(s)`;
+  $("#crumbs").innerHTML = `${esc(t("search"))}: <strong>${esc(q)}</strong> — ${esc(t("hits", { n: hits.length }))}`;
   $("#empty").hidden = hits.length > 0;
   $("#rows").innerHTML = hits.map((h) => {
     const line = h.kind === "content" ? ` <span class="muted">:${h.line}</span> ${esc(h.text || "")}` : "";
@@ -306,12 +307,25 @@ async function runSearch(q) {
       <td><a class="name" data-hit="${esc(h.path)}" data-cat="${esc(h.cat || "")}">${esc(h.path)}</a>${line}</td>
       <td class="num"></td>
       <td class="num"></td>
-      <td class="acts"><a href="${fileURL(h.path, true)}">Download</a></td>
+      <td class="acts"><a href="${fileURL(h.path, true)}">${esc(t("download"))}</a></td>
     </tr>`;
   }).join("");
 }
 
 // ---- wiring --------------------------------------------------------------
+
+function redraw() {
+  if (!$("#editor").hidden) {
+    $("#save").textContent = t("save");
+    $("#preview").textContent = $("#edPrev").hidden ? t("preview") : t("closePreview");
+    return;
+  }
+  if (state.search) {
+    runSearch(state.search);
+    return;
+  }
+  load(state.path);
+}
 
 $("#home").onclick = (ev) => { ev.preventDefault(); load(""); };
 $("#mkdir").onclick = makeFolder;
@@ -323,7 +337,7 @@ $("#file").onchange = (ev) => {
 $("#rows").onclick = onRowsClick;
 $("#back").onclick = () => {
   if (state.editing && $("#edText").value !== state.editing.saved) {
-    if (!confirm("Discard unsaved changes?")) return;
+    if (!confirm(t("discardConfirm"))) return;
   }
   state.editing = null;
   load(state.path);
@@ -368,6 +382,8 @@ document.addEventListener("drop", (ev) => {
     uploadFiles([...ev.dataTransfer.files]);
   }
 });
+
+window.i18n.init($("#lang"), redraw);
 
 if ("serviceWorker" in navigator) {
   navigator.serviceWorker.register("/sw.js").catch(() => {});

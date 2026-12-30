@@ -12,10 +12,11 @@
 <body>
 <header>
   <a class="brand" href="/" id="home">filebucket</a>
-  <input id="q" type="search" placeholder="Search files…" autocomplete="off">
+  <input id="q" type="search" placeholder="Search files…" autocomplete="off" data-i18n-placeholder="searchPlaceholder">
   <span class="spacer"></span>
-  <button id="mkdir">New folder</button>
-  <button id="pick" class="primary">Upload</button>
+  <select id="lang"></select>
+  <button id="mkdir" data-i18n="newFolder">New folder</button>
+  <button id="pick" class="primary" data-i18n="upload">Upload</button>
   <input id="file" type="file" multiple hidden>
 </header>
 
@@ -23,19 +24,19 @@
   <nav id="crumbs"></nav>
   <div id="flash" hidden></div>
   <table id="list">
-    <thead><tr><th>Name</th><th class="num">Size</th><th class="num">Modified</th><th></th></tr></thead>
+    <thead><tr><th data-i18n="colName">Name</th><th class="num" data-i18n="colSize">Size</th><th class="num" data-i18n="colModified">Modified</th><th></th></tr></thead>
     <tbody id="rows"></tbody>
   </table>
-  <p id="empty" hidden>Empty folder. Drop files here to upload.</p>
+  <p id="empty" hidden data-i18n="empty">Empty folder. Drop files here to upload.</p>
 </main>
 
 <main id="editor" hidden>
   <div class="bar">
-    <button id="back">← Back</button>
+    <button id="back" data-i18n="back">← Back</button>
     <strong id="edTitle"></strong>
     <span class="spacer"></span>
-    <button id="preview" hidden>Preview</button>
-    <button id="save" class="primary">Save</button>
+    <button id="preview" hidden data-i18n="preview">Preview</button>
+    <button id="save" class="primary" data-i18n="save">Save</button>
   </div>
   <div class="panes" id="panes">
     <textarea id="edText" spellcheck="false"></textarea>
@@ -43,7 +44,8 @@
   </div>
 </main>
 
-<div id="drop" hidden>Drop to upload</div>
+<div id="drop" hidden data-i18n="drop">Drop to upload</div>
+<script src="/i18n.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

@@ -39,13 +39,15 @@ button {
 button:hover { border-color: #c9c7c0; }
 button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
 button:disabled { opacity: .5; cursor: default; }
-input[type=search], input[type=text] {
+input[type=search], input[type=text], select {
   font: inherit;
   padding: 6px 10px;
   border: 1px solid var(--line);
   border-radius: 6px;
   background: var(--panel);
+  color: inherit;
 }
+#lang { max-width: 130px; }
 main { padding: 16px; max-width: 1100px; margin: 0 auto; }
 nav { margin-bottom: 10px; font-size: 14px; color: var(--muted); }
 nav a { color: var(--accent); text-decoration: none; cursor: pointer; }
@@ -97,6 +99,9 @@ tbody tr:hover { background: #fafaf8; }
 /* Mobile: rows become cards, actions sit below the name, 36px targets. */
 @media (max-width: 700px) {
   header { flex-wrap: wrap; padding: 8px 10px; }
+  header .spacer { display: none; }
+  header button { padding: 6px 9px; }
+  select { padding: 6px 5px; }
   #q { order: 3; flex: 1 1 100%; max-width: none; }
   main { padding: 10px; }
   #list, #list tbody, #list tr, #list td { display: block; width: 100%; }

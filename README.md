@@ -3,6 +3,14 @@
 Minimal file bucket: a poor man's Nextcloud. One Go binary, embedded UI, no
 database, no auth. Put Cloudflare in front for access control.
 
+## Screenshots
+
+![Desktop file browser](screenshots/browse.png)
+
+![Markdown editor with preview in Greek](screenshots/editor.png)
+
+<img src="screenshots/mobile.png" alt="Mobile card layout" width="300">
+
 ## Features
 
 - Browse, create, rename, delete folders; upload (streamed to disk) and
@@ -12,6 +20,9 @@ database, no auth. Put Cloudflare in front for access control.
   origin) so it cannot call the app API.
 - Search filenames and contents of text/markdown/html files (on-demand walk,
   no index).
+- UI in 10 languages: English, Ελληνικά, Deutsch, Français, Español, Italiano,
+  Português, Русский, 中文, 日本語. Auto-detects the browser language; the
+  header picker saves the choice locally.
 - Mobile card layout and PWA manifest; add to home screen for standalone
   mode. A service worker caches the app shell so the UI opens offline;
   file listing and edits still need the network.

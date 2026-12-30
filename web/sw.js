@@ -1,8 +1,8 @@
 "use strict";
 
 // App shell cache: lets the UI open offline. /api and /files stay online.
-const CACHE = "filebucket-v1";
-const SHELL = ["/", "/style.css", "/app.js", "/manifest.json", "/icon.svg"];
+const CACHE = "filebucket-v2";
+const SHELL = ["/", "/style.css", "/i18n.js", "/app.js", "/manifest.json", "/icon.svg"];
 
 self.addEventListener("install", (ev) => {
   ev.waitUntil(
