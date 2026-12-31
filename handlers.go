@@ -28,6 +28,7 @@ var webFS embed.FS
 type api struct {
 	store       *Store
 	md          goldmark.Markdown
+	readOnly    bool
 	shareSecret []byte
 	shareHost   string
 	shareBase   string
@@ -51,6 +52,7 @@ func newRouterCfg(st *Store, cfg routerConfig) http.Handler {
 	a := &api{
 		store:       st,
 		md:          goldmark.New(),
+		readOnly:    cfg.ReadOnly,
 		shareSecret: []byte(cfg.ShareSecret),
 		shareHost:   cfg.ShareHost,
 		shareBase:   cfg.ShareBase,
@@ -123,9 +125,10 @@ func newRouterCfg(st *Store, cfg routerConfig) http.Handler {
 // logReq logs one line per request with status and duration.
 func logReq(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
 		rec := &statusRec{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(rec, r)
-		log.Printf("%s %s %d", r.Method, r.URL.Path, rec.status)
+		log.Printf("%s %s %d %s", r.Method, r.URL.Path, rec.status, time.Since(start).Round(time.Millisecond))
 	})
 }
 

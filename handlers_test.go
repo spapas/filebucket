@@ -283,6 +283,23 @@ func TestReadOnlyBlocksNewFile(t *testing.T) {
 	}
 }
 
+func TestRenderDropsDangerousURLs(t *testing.T) {
+	_, h := newTestServer(t)
+	body := "[click](&#106;avascript:alert(1))\n\n" +
+		"<javascript:alert(2)>\n\n" +
+		"![alt](javascript:alert(3))"
+	req := httptest.NewRequest("POST", "/api/render", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("render status = %d", rec.Code)
+	}
+	lower := strings.ToLower(rec.Body.String())
+	if strings.Contains(lower, `href="javascript:`) || strings.Contains(lower, `src="javascript:`) {
+		t.Fatalf("dangerous URL rendered: %s", rec.Body)
+	}
+}
+
 func TestRenderDropsRawHTML(t *testing.T) {
 	_, h := newTestServer(t)
 	req := httptest.NewRequest("POST", "/api/render", strings.NewReader("# Title\n\n<b>x</b>\n\n[link](https://example.com)"))

@@ -565,6 +565,10 @@ func (a *api) shareUpload(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	if a.readOnly {
+		fail(w, ErrReadOnly)
+		return
+	}
 	full, err := a.store.ResolveExisting(payload.Path)
 	if err != nil {
 		http.NotFound(w, r)

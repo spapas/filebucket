@@ -331,6 +331,41 @@ func mustList(t *testing.T, st *Store, rel string) []Entry {
 	return entries
 }
 
+func TestReadOnlyBlocksDropUpload(t *testing.T) {
+	st := newTestStore(t)
+	os.MkdirAll(filepath.Join(st.Root(), "drop"), 0o755)
+	h := newRouterCfg(st, routerConfig{
+		ReadOnly:    true,
+		ShareSecret: "test-secret",
+		ShareHost:   "share.test",
+		ShareTTL:    time.Hour,
+	})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "http://files.test/api/share",
+		strings.NewReader(`{"path":"drop","drop":true}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("drop create = %d %s", rec.Code, rec.Body)
+	}
+	var created struct {
+		URL string `json:"url"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	token := shareTokenFromURL(t, created.URL)
+	body, ct := multipartBody(t, "file", "incoming.txt", "from drop")
+	req := httptest.NewRequest("POST", "http://share.test/s/"+token, body)
+	req.Header.Set("Content-Type", ct)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("drop upload in read-only = %d, want 403", rec.Code)
+	}
+	if _, err := os.Stat(filepath.Join(st.Root(), "drop", "incoming.txt")); !os.IsNotExist(err) {
+		t.Fatalf("file written in read-only mode: %v", err)
+	}
+}
+
 func TestShareFolderZip(t *testing.T) {
 	st := newTestStore(t)
 	os.MkdirAll(filepath.Join(st.Root(), "docs"), 0o755)
