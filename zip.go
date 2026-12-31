@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 )
@@ -66,6 +67,121 @@ func (s *Store) prepareZip(rels []string) ([]zipItem, error) {
 		}
 	}
 	return items, nil
+}
+
+type capReader struct {
+	r    io.Reader
+	used *int64
+	max  int64
+}
+
+func (c *capReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	*c.used += int64(n)
+	if *c.used > c.max {
+		return n, ErrTooBig
+	}
+	return n, err
+}
+
+func cleanZipName(raw string) (string, error) {
+	raw = strings.TrimSuffix(raw, "/")
+	if raw == "" || strings.HasPrefix(raw, "/") || strings.Contains(raw, "\\") || strings.ContainsRune(raw, 0) {
+		return "", ErrBadPath
+	}
+	for _, seg := range strings.Split(raw, "/") {
+		if seg == "" || seg == "." || seg == ".." || strings.HasPrefix(seg, hiddenPrefix) {
+			return "", ErrBadPath
+		}
+	}
+	return raw, nil
+}
+
+// ExtractZip unpacks rel (a .zip file) into a sibling folder with the same
+// base name. It refuses traversal, hidden entries, existing destinations and
+// archives whose total uncompressed size exceeds the upload limit.
+func (s *Store) ExtractZip(rel string) error {
+	if rel == "" {
+		return ErrBadPath
+	}
+	if strings.ToLower(path.Ext(rel)) != ".zip" {
+		return ErrBadType
+	}
+	full, err := s.ResolveExisting(rel)
+	if err != nil {
+		return err
+	}
+	destRel := strings.TrimSuffix(filepath.ToSlash(rel), path.Ext(rel))
+	destFull, err := s.resolve(destRel)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Lstat(destFull); err == nil {
+		return ErrExists
+	}
+	f, err := os.Open(full)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || info.IsDir() {
+		return ErrBadPath
+	}
+	zr, err := zip.NewReader(f, info.Size())
+	if err != nil {
+		return ErrBadType
+	}
+	var total int64
+	for _, zf := range zr.File {
+		if _, err := cleanZipName(zf.Name); err != nil {
+			return ErrBadPath
+		}
+		if zf.FileInfo().IsDir() {
+			continue
+		}
+		total += int64(zf.UncompressedSize64)
+		if total > s.maxUpload {
+			return ErrTooBig
+		}
+	}
+	if err := os.MkdirAll(destFull, dirPerm); err != nil {
+		return err
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.RemoveAll(destFull)
+		}
+	}()
+	var written int64
+	for _, zf := range zr.File {
+		name, _ := cleanZipName(zf.Name)
+		target := filepath.Join(destFull, filepath.FromSlash(name))
+		if !within(destFull, target) {
+			return ErrBadPath
+		}
+		if zf.FileInfo().IsDir() {
+			if err := os.MkdirAll(target, dirPerm); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(target), dirPerm); err != nil {
+			return err
+		}
+		rc, err := zf.Open()
+		if err != nil {
+			return err
+		}
+		err = s.writeAtomic(target, &capReader{r: rc, used: &written, max: s.maxUpload})
+		rc.Close()
+		if err != nil {
+			return err
+		}
+	}
+	cleanup = false
+	return nil
 }
 
 func writeZip(w io.Writer, items []zipItem) error {

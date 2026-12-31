@@ -1,12 +1,17 @@
 package main
 
 import (
+	"bytes"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"html"
+	"io"
+	"log"
 	"mime"
 	"net"
 	"net/http"
@@ -14,32 +19,52 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 )
+
+const sharesFileName = hiddenPrefix + "shares.json"
 
 var errBadToken = errors.New("bad share token")
 
 type sharePayload struct {
 	Path string `json:"p"`
 	Exp  int64  `json:"e"`
+	Kind string `json:"k,omitempty"`
+	Pw   string `json:"w,omitempty"`
+	ID   string `json:"i,omitempty"`
 }
 
-func (a *api) serializeShare(rel string) (string, int64, error) {
+type shareRecord struct {
+	ID      string `json:"id"`
+	Token   string `json:"token"`
+	Path    string `json:"path"`
+	Kind    string `json:"kind"`
+	Exp     int64  `json:"exp"`
+	Created int64  `json:"created"`
+}
+
+func (a *api) signShare(p sharePayload) (string, error) {
 	if len(a.shareSecret) == 0 {
-		return "", 0, ErrShareDisabled
+		return "", ErrShareDisabled
 	}
-	exp := time.Now().Add(a.shareTTL).Unix()
-	data, err := json.Marshal(sharePayload{Path: filepath.ToSlash(rel), Exp: exp})
+	data, err := json.Marshal(p)
 	if err != nil {
-		return "", 0, err
+		return "", err
 	}
 	body := base64.RawURLEncoding.EncodeToString(data)
 	mac := hmac.New(sha256.New, a.shareSecret)
 	mac.Write([]byte(body))
 	sig := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
-	return body + "." + sig, exp, nil
+	return body + "." + sig, nil
+}
+
+func (a *api) serializeShare(rel string) (string, int64, error) {
+	exp := time.Now().Add(a.shareTTL).Unix()
+	token, err := a.signShare(sharePayload{Path: filepath.ToSlash(rel), Exp: exp})
+	return token, exp, err
 }
 
 func parseShareToken(token string, secret []byte) (sharePayload, error) {
@@ -73,6 +98,142 @@ func parseShareToken(token string, secret []byte) (sharePayload, error) {
 	return payload, nil
 }
 
+func (a *api) passwordTag(password string) string {
+	mac := hmac.New(sha256.New, a.shareSecret)
+	mac.Write([]byte("pw:" + password))
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+func (a *api) checkSharePassword(w http.ResponseWriter, r *http.Request, payload sharePayload) bool {
+	if payload.Pw == "" {
+		return true
+	}
+	_, pass, ok := r.BasicAuth()
+	got := a.passwordTag(pass)
+	if !ok || !hmac.Equal([]byte(got), []byte(payload.Pw)) {
+		w.Header().Set("WWW-Authenticate", `Basic realm="filebucket share", charset="UTF-8"`)
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return false
+	}
+	return true
+}
+
+func newShareID() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return strconv.FormatInt(time.Now().UnixNano(), 16)
+	}
+	return hex.EncodeToString(b[:])
+}
+
+func (a *api) sharesPath() string {
+	return filepath.Join(a.store.Root(), sharesFileName)
+}
+
+func (a *api) loadSharesLocked() ([]shareRecord, error) {
+	b, err := os.ReadFile(a.sharesPath())
+	if errors.Is(err, os.ErrNotExist) {
+		return []shareRecord{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var recs []shareRecord
+	if err := json.Unmarshal(b, &recs); err != nil {
+		return []shareRecord{}, nil
+	}
+	return recs, nil
+}
+
+func (a *api) saveSharesLocked(recs []shareRecord) error {
+	data, err := json.Marshal(recs)
+	if err != nil {
+		return err
+	}
+	return a.store.writeAtomic(a.sharesPath(), bytes.NewReader(data))
+}
+
+func pruneShareRecords(recs []shareRecord) ([]shareRecord, bool) {
+	now := time.Now().Unix()
+	out := make([]shareRecord, 0, len(recs))
+	changed := false
+	for _, r := range recs {
+		if r.Exp > 0 && r.Exp < now {
+			changed = true
+			continue
+		}
+		out = append(out, r)
+	}
+	return out, changed
+}
+
+func (a *api) addShareRecord(rec shareRecord) error {
+	a.shareMu.Lock()
+	defer a.shareMu.Unlock()
+	recs, err := a.loadSharesLocked()
+	if err != nil {
+		return err
+	}
+	recs, _ = pruneShareRecords(recs)
+	recs = append(recs, rec)
+	return a.saveSharesLocked(recs)
+}
+
+func (a *api) shareActive(id string) bool {
+	if id == "" {
+		return false
+	}
+	a.shareMu.Lock()
+	defer a.shareMu.Unlock()
+	recs, err := a.loadSharesLocked()
+	if err != nil {
+		return false
+	}
+	for _, r := range recs {
+		if r.ID == id && (r.Exp == 0 || r.Exp >= time.Now().Unix()) {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *api) listShares() ([]shareRecord, error) {
+	a.shareMu.Lock()
+	defer a.shareMu.Unlock()
+	recs, err := a.loadSharesLocked()
+	if err != nil {
+		return nil, err
+	}
+	recs, changed := pruneShareRecords(recs)
+	if changed {
+		_ = a.saveSharesLocked(recs)
+	}
+	sort.Slice(recs, func(i, j int) bool { return recs[i].Created > recs[j].Created })
+	return recs, nil
+}
+
+func (a *api) revokeShare(id string) error {
+	a.shareMu.Lock()
+	defer a.shareMu.Unlock()
+	recs, err := a.loadSharesLocked()
+	if err != nil {
+		return err
+	}
+	out := recs[:0]
+	found := false
+	for _, r := range recs {
+		if r.ID == id {
+			found = true
+			continue
+		}
+		out = append(out, r)
+	}
+	if !found {
+		return ErrNotFound
+	}
+	return a.saveSharesLocked(out)
+}
+
 func normalizeHost(h string) string {
 	h = strings.ToLower(strings.TrimSpace(h))
 	if host, _, err := net.SplitHostPort(h); err == nil {
@@ -93,14 +254,15 @@ func hostMatches(reqHost, cfgHost string) bool {
 	return false
 }
 
-// shareHostGate limits the public share hostname to GET /s/* only.
+// shareHostGate limits the public share hostname to GET/HEAD/POST /s/* only.
 func shareHostGate(next http.Handler, shareHost string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !hostMatches(r.Host, shareHost) {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if (r.Method == http.MethodGet || r.Method == http.MethodHead) && strings.HasPrefix(r.URL.Path, "/s/") {
+		methodOK := r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodPost
+		if methodOK && strings.HasPrefix(r.URL.Path, "/s/") {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -134,7 +296,10 @@ func (a *api) shareCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		Path string `json:"path"`
+		Path     string `json:"path"`
+		Drop     bool   `json:"drop"`
+		TTLHours int64  `json:"ttlHours"`
+		Password string `json:"password"`
 	}
 	if !decodeJSON(w, r, &in) {
 		return
@@ -143,16 +308,96 @@ func (a *api) shareCreate(w http.ResponseWriter, r *http.Request) {
 		fail(w, ErrBadPath)
 		return
 	}
-	if _, err := a.store.ResolveExisting(in.Path); err != nil {
-		fail(w, err)
-		return
-	}
-	token, exp, err := a.serializeShare(in.Path)
+	full, err := a.store.ResolveExisting(in.Path)
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	writeJSON(w, map[string]any{"url": a.shareURL(r, token), "expires": exp})
+	info, err := os.Stat(full)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	kind := ""
+	if in.Drop {
+		if !info.IsDir() {
+			fail(w, ErrBadPath)
+			return
+		}
+		kind = "drop"
+	}
+	ttl := a.shareTTL
+	if in.TTLHours > 0 {
+		ttl = time.Duration(in.TTLHours) * time.Hour
+	}
+	exp := time.Now().Add(ttl).Unix()
+	id := newShareID()
+	payload := sharePayload{Path: filepath.ToSlash(in.Path), Exp: exp, Kind: kind, ID: id}
+	if in.Password != "" {
+		payload.Pw = a.passwordTag(in.Password)
+	}
+	token, err := a.signShare(payload)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	rec := shareRecord{ID: id, Token: token, Path: payload.Path, Kind: kind, Exp: exp, Created: time.Now().Unix()}
+	if err := a.addShareRecord(rec); err != nil {
+		fail(w, err)
+		return
+	}
+	if a.store != nil {
+		a.store.Log("share", payload.Path)
+	}
+	writeJSON(w, map[string]any{"url": a.shareURL(r, token), "expires": exp, "id": id})
+}
+
+func (a *api) sharesList(w http.ResponseWriter, r *http.Request) {
+	recs, err := a.listShares()
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	out := make([]map[string]any, 0, len(recs))
+	for _, rec := range recs {
+		out = append(out, map[string]any{
+			"id":      rec.ID,
+			"path":    rec.Path,
+			"kind":    rec.Kind,
+			"expires": rec.Exp,
+			"created": rec.Created,
+			"url":     a.shareURL(r, rec.Token),
+		})
+	}
+	writeJSON(w, out)
+}
+
+func (a *api) shareRevoke(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		ID string `json:"id"`
+	}
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	if err := a.revokeShare(in.ID); err != nil {
+		fail(w, err)
+		return
+	}
+	a.store.Log("revoke_share", in.ID)
+	writeJSON(w, map[string]string{"id": in.ID})
+}
+
+func (a *api) activeShareForRequest(w http.ResponseWriter, r *http.Request) (sharePayload, string, bool) {
+	token := r.PathValue("token")
+	payload, err := parseShareToken(token, a.shareSecret)
+	if err != nil || !a.shareActive(payload.ID) {
+		http.NotFound(w, r)
+		return sharePayload{}, "", false
+	}
+	if !a.checkSharePassword(w, r, payload) {
+		return sharePayload{}, "", false
+	}
+	return payload, token, true
 }
 
 func cleanShareSubpath(raw string) (string, error) {
@@ -184,6 +429,14 @@ func shareListHref(token, sub string) string {
 		return "/s/" + url.PathEscape(token)
 	}
 	return "/s/" + url.PathEscape(token) + "?path=" + url.QueryEscape(sub)
+}
+
+func shareZipHref(token, sub string) string {
+	href := shareListHref(token, sub)
+	if strings.Contains(href, "?") {
+		return href + "&zip=1"
+	}
+	return href + "?zip=1"
 }
 
 func (a *api) serveSharedFile(w http.ResponseWriter, r *http.Request, full, rel string) {
@@ -218,9 +471,8 @@ func (a *api) serveSharedFile(w http.ResponseWriter, r *http.Request, full, rel 
 }
 
 func (a *api) shareGet(w http.ResponseWriter, r *http.Request) {
-	payload, err := parseShareToken(r.PathValue("token"), a.shareSecret)
-	if err != nil {
-		http.NotFound(w, r)
+	payload, token, ok := a.activeShareForRequest(w, r)
+	if !ok {
 		return
 	}
 	sharedFull, err := a.store.ResolveExisting(payload.Path)
@@ -233,8 +485,16 @@ func (a *api) shareGet(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	if payload.Kind == "drop" {
+		if !sharedInfo.IsDir() {
+			http.NotFound(w, r)
+			return
+		}
+		a.shareDropPage(w, r, token)
+		return
+	}
 	if !sharedInfo.IsDir() {
-		if r.URL.Query().Get("path") != "" {
+		if r.URL.Query().Get("path") != "" || r.URL.Query().Get("zip") != "" {
 			http.NotFound(w, r)
 			return
 		}
@@ -261,7 +521,31 @@ func (a *api) shareGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !targetInfo.IsDir() {
+		if r.URL.Query().Get("zip") != "" {
+			http.NotFound(w, r)
+			return
+		}
 		a.serveSharedFile(w, r, targetFull, targetRel)
+		return
+	}
+	if r.URL.Query().Get("zip") != "" {
+		items, err := a.store.prepareZip([]string{targetRel})
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		h := w.Header()
+		h.Set("Content-Type", "application/zip")
+		h.Set("X-Robots-Tag", "noindex")
+		h.Set("Cache-Control", "no-store")
+		cd := mime.FormatMediaType("attachment", map[string]string{"filename": path.Base(targetRel) + ".zip"})
+		if cd == "" {
+			cd = "attachment"
+		}
+		h.Set("Content-Disposition", cd)
+		if err := writeZip(w, items); err != nil {
+			log.Printf("share zip: %v", err)
+		}
 		return
 	}
 	entries, err := a.store.List(targetRel)
@@ -270,6 +554,74 @@ func (a *api) shareGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.shareListing(w, r, payload.Path, sub, entries)
+}
+
+func (a *api) shareUpload(w http.ResponseWriter, r *http.Request) {
+	payload, token, ok := a.activeShareForRequest(w, r)
+	if !ok {
+		return
+	}
+	if payload.Kind != "drop" {
+		http.NotFound(w, r)
+		return
+	}
+	full, err := a.store.ResolveExisting(payload.Path)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	info, err := os.Stat(full)
+	if err != nil || !info.IsDir() {
+		http.NotFound(w, r)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, a.store.MaxUpload())
+	mr, err := r.MultipartReader()
+	if err != nil {
+		fail(w, ErrBadPath)
+		return
+	}
+	for {
+		part, err := mr.NextPart()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		name := part.FileName()
+		if name == "" {
+			part.Close()
+			continue
+		}
+		p, err := a.store.Upload(payload.Path, name, part)
+		part.Close()
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		a.store.Log("upload", p)
+	}
+	http.Redirect(w, r, "/s/"+url.PathEscape(token)+"?ok=1", http.StatusSeeOther)
+}
+
+func (a *api) shareDropPage(w http.ResponseWriter, r *http.Request, token string) {
+	uploaded := ""
+	if r.URL.Query().Get("ok") != "" {
+		uploaded = `<p class="ok">Uploaded.</p>`
+	}
+	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>Drop files</title>` +
+		`<style>body{margin:0;font:15px/1.5 system-ui,sans-serif;background:#f5f6fa;color:#1d2433}main{max-width:560px;margin:0 auto;padding:32px 20px}h1{font-size:20px;margin:0 0 6px}p.sub{margin:0 0 20px;color:#6c7587;font-size:13px}form{display:flex;flex-direction:column;gap:12px;padding:20px;background:#fff;border:1px solid #e2e5ed;border-radius:12px}input[type=file]{font:inherit}button{font:inherit;font-weight:500;color:#fff;background:#2563eb;border:0;border-radius:8px;padding:9px 14px;cursor:pointer;align-self:flex-start}p.ok{margin:0 0 12px;color:#15803d;font-weight:600}</style></head><body><main>` +
+		`<h1>Drop files</h1><p class="sub">Upload only, no listing.</p>` + uploaded +
+		`<form method="post" enctype="multipart/form-data" action="/s/` + html.EscapeString(url.PathEscape(token)) + `">` +
+		`<input type="file" name="file" multiple required><button type="submit">Upload</button></form></main></body></html>`
+	h := w.Header()
+	h.Set("Content-Type", "text/html; charset=utf-8")
+	h.Set("X-Robots-Tag", "noindex")
+	h.Set("Cache-Control", "no-store")
+	h.Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'")
+	_, _ = w.Write([]byte(page))
 }
 
 func (a *api) shareListing(w http.ResponseWriter, r *http.Request, root, sub string, entries []Entry) {
@@ -283,15 +635,19 @@ func (a *api) shareListing(w http.ResponseWriter, r *http.Request, root, sub str
 	var b strings.Builder
 	esc := html.EscapeString
 	b.WriteString(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>Shared files</title>`)
-	b.WriteString(`<style>body{margin:0;font:15px/1.5 system-ui,sans-serif;background:#f5f6fa;color:#1d2433}main{max-width:820px;margin:0 auto;padding:24px}h1{font-size:20px;margin:0 0 4px}p.sub{margin:0 0 18px;color:#6c7587;font-size:13px}ul{list-style:none;margin:0;padding:0;background:#fff;border:1px solid #e2e5ed;border-radius:12px;overflow:hidden}li{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:11px 14px;border-bottom:1px solid #e2e5ed}li:last-child{border-bottom:0}a{color:#2563eb;text-decoration:none;font-weight:500}a:hover{text-decoration:underline}span.meta{color:#6c7587;font-size:13px;white-space:nowrap}nav{margin-bottom:14px;font-size:14px}</style></head><body><main>`)
+	b.WriteString(`<style>body{margin:0;font:15px/1.5 system-ui,sans-serif;background:#f5f6fa;color:#1d2433}main{max-width:820px;margin:0 auto;padding:24px}h1{font-size:20px;margin:0 0 4px}p.sub{margin:0 0 18px;color:#6c7587;font-size:13px}ul{list-style:none;margin:0;padding:0;background:#fff;border:1px solid #e2e5ed;border-radius:12px;overflow:hidden}li{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:11px 14px;border-bottom:1px solid #e2e5ed}li:last-child{border-bottom:0}a{color:#2563eb;text-decoration:none;font-weight:500}a:hover{text-decoration:underline}span.meta{color:#6c7587;font-size:13px;white-space:nowrap}nav{display:flex;gap:14px;margin-bottom:14px;font-size:14px}</style></head><body><main>`)
 	b.WriteString(`<h1>`)
 	b.WriteString(esc(display))
 	b.WriteString(`</h1><p class="sub">Read-only shared folder</p>`)
+	b.WriteString(`<nav>`)
 	if parent != "" || sub != "" {
-		b.WriteString(`<nav><a href="`)
+		b.WriteString(`<a href="`)
 		b.WriteString(esc(shareListHref(token, parent)))
-		b.WriteString(`">← Up</a></nav>`)
+		b.WriteString(`">← Up</a>`)
 	}
+	b.WriteString(`<a href="`)
+	b.WriteString(esc(shareZipHref(token, sub)))
+	b.WriteString(`">Download ZIP</a></nav>`)
 	b.WriteString(`<ul>`)
 	if len(entries) == 0 {
 		b.WriteString(`<li><span class="meta">Empty folder</span></li>`)

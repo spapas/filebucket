@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path"
@@ -59,6 +60,8 @@ const (
 	trashDirName     = hiddenPrefix + "trash"
 	trashMetaName    = "meta.json"
 	trashDataName    = "data"
+	historyDirName   = hiddenPrefix + "history"
+	maxHistory       = 10
 	defaultTrashDays = 30
 )
 
@@ -488,6 +491,23 @@ func (s *Store) Trash() ([]TrashEntry, error) {
 	return out, nil
 }
 
+func uniquePath(base string) (string, error) {
+	if _, err := os.Lstat(base); os.IsNotExist(err) {
+		return base, nil
+	}
+	dir := filepath.Dir(base)
+	name := filepath.Base(base)
+	ext := filepath.Ext(name)
+	stem := strings.TrimSuffix(name, ext)
+	for i := 1; i < 1000; i++ {
+		cand := filepath.Join(dir, fmt.Sprintf("%s (%d)%s", stem, i, ext))
+		if _, err := os.Lstat(cand); os.IsNotExist(err) {
+			return cand, nil
+		}
+	}
+	return "", ErrExists
+}
+
 func (s *Store) Restore(id string) error {
 	if !validTrashID(id) {
 		return ErrBadPath
@@ -504,8 +524,9 @@ func (s *Store) Restore(id string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := os.Lstat(target); err == nil {
-		return ErrExists
+	target, err = uniquePath(target)
+	if err != nil {
+		return err
 	}
 	if err := os.MkdirAll(filepath.Dir(target), dirPerm); err != nil {
 		return err
@@ -615,6 +636,9 @@ func (s *Store) SaveTextIf(rel, body, etag string) (string, error) {
 	if etag != "" && etag != etagFor(info) {
 		return "", ErrConflict
 	}
+	if err := s.snapshotText(rel, full, info); err != nil {
+		return "", err
+	}
 	if err := s.writeAtomic(full, strings.NewReader(body)); err != nil {
 		return "", err
 	}
@@ -623,6 +647,114 @@ func (s *Store) SaveTextIf(rel, body, etag string) (string, error) {
 		return "", err
 	}
 	return etagFor(info), nil
+}
+
+type HistoryEntry struct {
+	ID   string `json:"id"`
+	Mod  int64  `json:"mod"`
+	Size int64  `json:"size"`
+}
+
+func (s *Store) snapshotText(rel, full string, info os.FileInfo) error {
+	if info.Size() == 0 || info.Size() > maxTextBytes {
+		return nil
+	}
+	old, err := os.ReadFile(full)
+	if err != nil {
+		return err
+	}
+	dir := filepath.Join(s.root, historyDirName, filepath.FromSlash(rel))
+	if err := os.MkdirAll(dir, dirPerm); err != nil {
+		return err
+	}
+	id := strconv.FormatInt(time.Now().UnixNano(), 10)
+	if err := os.WriteFile(filepath.Join(dir, id), old, filePerm); err != nil {
+		return err
+	}
+	pruneHistory(dir)
+	return nil
+}
+
+func pruneHistory(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) <= maxHistory {
+		return
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() > entries[j].Name() })
+	for _, e := range entries[maxHistory:] {
+		_ = os.Remove(filepath.Join(dir, e.Name()))
+	}
+}
+
+func validHistoryID(id string) bool {
+	if id == "" {
+		return false
+	}
+	for _, c := range id {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Store) History(rel string) ([]HistoryEntry, error) {
+	if rel == "" {
+		return nil, ErrBadPath
+	}
+	cat := category(rel)
+	if cat != CatText && cat != CatMarkdown {
+		return nil, ErrBadType
+	}
+	if _, err := s.resolve(rel); err != nil {
+		return nil, err
+	}
+	dir := filepath.Join(s.root, historyDirName, filepath.FromSlash(rel))
+	items, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return []HistoryEntry{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	out := make([]HistoryEntry, 0, len(items))
+	for _, it := range items {
+		if it.IsDir() || !validHistoryID(it.Name()) {
+			continue
+		}
+		info, err := it.Info()
+		if err != nil {
+			continue
+		}
+		out = append(out, HistoryEntry{ID: it.Name(), Mod: info.ModTime().Unix(), Size: info.Size()})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID > out[j].ID })
+	return out, nil
+}
+
+func (s *Store) ReadHistory(rel, id string) (string, error) {
+	if rel == "" || !validHistoryID(id) {
+		return "", ErrBadPath
+	}
+	if _, err := s.resolve(rel); err != nil {
+		return "", err
+	}
+	full := filepath.Join(s.root, historyDirName, filepath.FromSlash(rel), id)
+	info, err := os.Stat(full)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", ErrNotFound
+	}
+	if err != nil {
+		return "", err
+	}
+	if info.Size() > maxTextBytes {
+		return "", ErrTooBig
+	}
+	b, err := os.ReadFile(full)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
 }
 
 func (s *Store) Upload(relDir, filename string, r io.Reader) (string, error) {

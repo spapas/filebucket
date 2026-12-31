@@ -16,6 +16,7 @@ import (
 	"path"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/yuin/goldmark"
@@ -31,6 +32,7 @@ type api struct {
 	shareHost   string
 	shareBase   string
 	shareTTL    time.Duration
+	shareMu     sync.Mutex
 }
 
 type routerConfig struct {
@@ -71,8 +73,13 @@ func newRouterCfg(st *Store, cfg routerConfig) http.Handler {
 	mux.HandleFunc("GET /api/trash", a.trash)
 	mux.HandleFunc("GET /api/zip", a.zip)
 	mux.HandleFunc("GET /api/info", a.info)
+	mux.HandleFunc("GET /api/history", a.history)
+	mux.HandleFunc("GET /api/activity", a.activity)
+	mux.HandleFunc("GET /api/shares", a.sharesList)
+	mux.HandleFunc("POST /api/shares/revoke", a.shareRevoke)
 	mux.HandleFunc("POST /api/share", a.shareCreate)
 	mux.HandleFunc("GET /s/{token}", a.shareGet)
+	mux.HandleFunc("POST /s/{token}", a.shareUpload)
 	mux.HandleFunc("POST /api/render", a.render)
 	mux.HandleFunc("GET /files", a.file)
 	mux.HandleFunc("GET /healthz", a.health)
@@ -80,24 +87,30 @@ func newRouterCfg(st *Store, cfg routerConfig) http.Handler {
 	if cfg.ReadOnly {
 		readOnly := func(w http.ResponseWriter, r *http.Request) { fail(w, ErrReadOnly) }
 		mux.HandleFunc("PUT /api/text", readOnly)
+		mux.HandleFunc("POST /api/history/restore", readOnly)
 		mux.HandleFunc("POST /api/mkdir", readOnly)
 		mux.HandleFunc("POST /api/newfile", readOnly)
 		mux.HandleFunc("POST /api/upload", readOnly)
 		mux.HandleFunc("POST /api/delete", readOnly)
 		mux.HandleFunc("POST /api/rename", readOnly)
 		mux.HandleFunc("POST /api/restore", readOnly)
+		mux.HandleFunc("POST /api/extract", readOnly)
 		mux.HandleFunc("POST /api/trash/purge", readOnly)
 		mux.HandleFunc("POST /api/trash/empty", readOnly)
+		mux.HandleFunc("POST /share-target", readOnly)
 	} else {
 		mux.HandleFunc("PUT /api/text", a.saveText)
+		mux.HandleFunc("POST /api/history/restore", a.historyRestore)
 		mux.HandleFunc("POST /api/mkdir", a.mkdir)
 		mux.HandleFunc("POST /api/newfile", a.newFile)
 		mux.HandleFunc("POST /api/upload", a.upload)
 		mux.HandleFunc("POST /api/delete", a.remove)
 		mux.HandleFunc("POST /api/rename", a.rename)
 		mux.HandleFunc("POST /api/restore", a.restore)
+		mux.HandleFunc("POST /api/extract", a.extract)
 		mux.HandleFunc("POST /api/trash/purge", a.purge)
 		mux.HandleFunc("POST /api/trash/empty", a.emptyTrash)
+		mux.HandleFunc("POST /share-target", a.shareTarget)
 	}
 
 	var handler http.Handler = mux
@@ -272,7 +285,63 @@ func (a *api) saveText(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	a.store.Log("save", p)
 	writeJSON(w, map[string]string{"path": p, "etag": etag})
+}
+
+func (a *api) history(w http.ResponseWriter, r *http.Request) {
+	entries, err := a.store.History(r.URL.Query().Get("path"))
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, entries)
+}
+
+func (a *api) historyRestore(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Path string `json:"path"`
+		ID   string `json:"id"`
+	}
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	text, err := a.store.ReadHistory(in.Path, in.ID)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	etag, err := a.store.SaveTextIf(in.Path, text, "")
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	a.store.Log("restore_history", in.Path+"#"+in.ID)
+	writeJSON(w, map[string]string{"path": in.Path, "text": text, "etag": etag})
+}
+
+func (a *api) activity(w http.ResponseWriter, r *http.Request) {
+	lines, err := a.store.Activity(maxActivityLines)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, lines)
+}
+
+func (a *api) extract(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Path string `json:"path"`
+	}
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	if err := a.store.ExtractZip(in.Path); err != nil {
+		fail(w, err)
+		return
+	}
+	a.store.Log("extract", in.Path)
+	writeJSON(w, map[string]string{"path": in.Path})
 }
 
 // render converts markdown from the request body to an HTML fragment.
@@ -307,6 +376,7 @@ func (a *api) newFile(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	a.store.Log("newfile", in.Path)
 	writeJSON(w, map[string]string{"path": in.Path})
 }
 
@@ -331,6 +401,7 @@ func (a *api) mkdir(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	a.store.Log("mkdir", in.Path)
 	writeJSON(w, map[string]string{"path": in.Path})
 }
 
@@ -345,6 +416,7 @@ func (a *api) remove(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	a.store.Log("delete", in.Path)
 	writeJSON(w, map[string]string{"path": in.Path})
 }
 
@@ -368,6 +440,7 @@ func (a *api) restore(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	a.store.Log("restore", in.ID)
 	writeJSON(w, map[string]string{"id": in.ID})
 }
 
@@ -382,6 +455,7 @@ func (a *api) purge(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	a.store.Log("purge", in.ID)
 	writeJSON(w, map[string]string{"id": in.ID})
 }
 
@@ -390,6 +464,7 @@ func (a *api) emptyTrash(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	a.store.Log("empty_trash", "")
 	writeJSON(w, map[string]string{"status": "ok"})
 }
 
@@ -405,6 +480,7 @@ func (a *api) rename(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	a.store.Log("rename", in.From+" -> "+in.To)
 	writeJSON(w, map[string]string{"path": in.To})
 }
 
@@ -492,9 +568,42 @@ func (a *api) upload(w http.ResponseWriter, r *http.Request) {
 			fail(w, err)
 			return
 		}
+		a.store.Log("upload", p)
 		saved = append(saved, p)
 	}
 	writeJSON(w, map[string]any{"saved": saved})
+}
+
+func (a *api) shareTarget(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, a.store.MaxUpload())
+	mr, err := r.MultipartReader()
+	if err != nil {
+		fail(w, ErrBadPath)
+		return
+	}
+	for {
+		part, err := mr.NextPart()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		name := part.FileName()
+		if name == "" {
+			part.Close()
+			continue
+		}
+		p, err := a.store.Upload("Shared", name, part)
+		part.Close()
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		a.store.Log("upload", p)
+	}
+	http.Redirect(w, r, "/?path=Shared", http.StatusSeeOther)
 }
 
 // file serves raw bytes inline or as attachment. Every response carries a

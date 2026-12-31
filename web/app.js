@@ -21,6 +21,8 @@ const PREF_KEYS = {
   theme: "filebucket.theme",
   favs: "filebucket.favs",
   recent: "filebucket.recent",
+  sortDir: "filebucket.sortDir",
+  searches: "filebucket.searches",
 };
 const SORTS = new Set(["name", "size", "modified"]);
 const VIEWS = new Set(["list", "grid"]);
@@ -36,8 +38,12 @@ const state = {
   loadSeq: 0,
   favs: getList(PREF_KEYS.favs),
   recent: getList(PREF_KEYS.recent),
+  searches: getList(PREF_KEYS.searches),
   quickItems: [],
+  visible: [],
+  lastSel: null,
   sort: SORTS.has(getPref(PREF_KEYS.sort, "")) ? getPref(PREF_KEYS.sort, "") : "name",
+  sortDir: getPref(PREF_KEYS.sortDir, "asc") === "desc" ? "desc" : "asc",
   view: VIEWS.has(getPref(PREF_KEYS.view, "")) ? getPref(PREF_KEYS.view, "") : "list",
 };
 
@@ -129,16 +135,133 @@ async function copyText(text) {
   return false;
 }
 
-async function shareEntry(path) {
+async function shareEntry(path, drop) {
+  const ttlRaw = prompt(t("shareTtlPrompt"), "");
+  if (ttlRaw === null) return;
+  let ttlHours = 0;
+  if (ttlRaw.trim()) {
+    ttlHours = parseInt(ttlRaw.trim(), 10);
+    if (!Number.isFinite(ttlHours) || ttlHours <= 0) {
+      flash(errorText("bad path"));
+      return;
+    }
+  }
+  const password = prompt(t("sharePasswordPrompt"), "");
+  if (password === null) return;
   try {
     const out = await api("/api/share", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ path }),
+      body: JSON.stringify({ path, drop: !!drop, ttlHours, password }),
     });
     const copied = await copyText(out.url);
     if (copied) flash(t("shareCopied"));
     else prompt(t("shareLink"), out.url);
+  } catch (e) { flashErr(e); }
+}
+
+function renderShares(items) {
+  const list = $("#sharesList");
+  if (!items.length) {
+    list.innerHTML = `<p class="empty-dlg">${esc(t("shareEmpty"))}</p>`;
+    return;
+  }
+  list.innerHTML = items.map((s) => `<div class="dlg-row">
+    <div><strong>${esc(s.path)}</strong><span class="muted">${s.kind === "drop" ? " · drop" : ""} · ${esc(fmtDate(s.expires))}</span></div>
+    <div class="acts">
+      <button data-share-act="copy" data-url="${esc(s.url)}">${esc(t("copyPath"))}</button>
+      <button data-share-act="revoke" data-id="${esc(s.id)}">${esc(t("revoke"))}</button>
+    </div>
+  </div>`).join("");
+}
+
+async function showShares() {
+  const dlg = $("#sharesDlg");
+  let items;
+  try {
+    items = await api("/api/shares");
+  } catch (e) { flashErr(e); return; }
+  renderShares(items);
+  if (dlg.showModal) dlg.showModal();
+  else dlg.setAttribute("open", "");
+}
+
+async function refreshShares() {
+  try {
+    renderShares(await api("/api/shares"));
+  } catch (e) { flashErr(e); }
+}
+
+async function restoreHistory(id) {
+  if (!state.editing || !confirm(t("restoreConfirm"))) return;
+  try {
+    const out = await api("/api/history/restore", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: state.editing.path, id }),
+    });
+    $("#edText").value = out.text;
+    state.editing.saved = out.text;
+    if (out.etag) state.editing.etag = out.etag;
+    clearDraft(state.editing.path);
+    updateWordCount();
+    if (!$("#edPrev").hidden) {
+      $("#edPrev").hidden = true;
+      $("#panes").classList.remove("split");
+      $("#preview").textContent = t("preview");
+    }
+    $("#historyDlg").close();
+  } catch (e) { flashErr(e); }
+}
+
+async function openHistory() {
+  if (!state.editing) return;
+  let entries;
+  try {
+    entries = await api("/api/history?path=" + encodeURIComponent(state.editing.path));
+  } catch (e) { flashErr(e); return; }
+  const list = $("#historyList");
+  list.innerHTML = entries.length
+    ? entries.map((h) => `<div class="dlg-row">
+        <div>${esc(fmtDate(h.mod))} <span class="muted">· ${esc(fmtSize(h.size))}</span></div>
+        <div class="acts"><button data-history-id="${esc(h.id)}">${esc(t("restore"))}</button></div>
+      </div>`).join("")
+    : `<p class="empty-dlg">${esc(t("historyEmpty"))}</p>`;
+  const dlg = $("#historyDlg");
+  if (dlg.showModal) dlg.showModal();
+  else dlg.setAttribute("open", "");
+}
+
+async function extractZip(path) {
+  try {
+    await api("/api/extract", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path }),
+    });
+    await load(state.path);
+    updateControls();
+  } catch (e) { flashErr(e); }
+}
+
+async function moveSelected() {
+  const paths = [...state.selected];
+  if (!paths.length) return;
+  const raw = prompt(t("movePrompt"), state.path);
+  if (raw === null) return;
+  const dest = raw.trim().replace(/^\/+|\/+$/g, "");
+  try {
+    for (const p of paths) {
+      const to = join(dest, baseName(p));
+      if (to === p) continue;
+      await api("/api/rename", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ from: p, to }),
+      });
+    }
+    state.selected.clear();
+    await load(state.path);
   } catch (e) { flashErr(e); }
 }
 
@@ -307,11 +430,13 @@ function renderCrumbs(path) {
 
 function sortEntries(entries) {
   const out = [...entries];
+  const sign = state.sortDir === "desc" ? -1 : 1;
+  const nameCmp = (a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
   out.sort((a, b) => {
     if (a.dir !== b.dir) return a.dir ? -1 : 1;
-    if (state.sort === "size") return b.size - a.size || a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
-    if (state.sort === "modified") return b.mod - a.mod || a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
-    return a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+    if (state.sort === "size") return sign * (a.size - b.size) || nameCmp(a, b);
+    if (state.sort === "modified") return sign * (a.mod - b.mod) || nameCmp(a, b);
+    return sign * nameCmp(a, b);
   });
   return out;
 }
@@ -327,6 +452,7 @@ function actionIcons(e) {
 
 function folderActions(e) {
   return `<a href="${zipURL([e.path])}">ZIP</a>` +
+    `<button class="icon-act" data-act="drop" data-path="${esc(e.path)}" title="${esc(t("dropLink"))}" aria-label="${esc(t("dropLink"))}">📥</button>` +
     actionIcons(e) +
     `<button data-act="rename" data-path="${esc(e.path)}" data-name="${esc(e.name)}">${esc(t("rename"))}</button>` +
     `<button data-act="delete" data-path="${esc(e.path)}">${esc(t("del"))}</button>`;
@@ -341,6 +467,9 @@ function fileActions(e) {
     html += `<a href="${fileURL(e.path)}" target="_blank" rel="noopener">${esc(t("open"))}</a>`;
   }
   html += `<a href="${fileURL(e.path, true)}">${esc(t("download"))}</a>`;
+  if (e.name.toLowerCase().endsWith(".zip")) {
+    html += `<button data-act="extract" data-path="${esc(e.path)}">${esc(t("extract"))}</button>`;
+  }
   html += actionIcons(e);
   html += `<button data-act="rename" data-path="${esc(e.path)}" data-name="${esc(e.name)}">${esc(t("rename"))}</button>`;
   html += `<button data-act="delete" data-path="${esc(e.path)}">${esc(t("del"))}</button>`;
@@ -350,6 +479,7 @@ function fileActions(e) {
 function renderRows(entries) {
   state.entries = entries;
   const sorted = sortEntries(entries);
+  state.visible = sorted;
   const showGrid = !state.search && !state.trashView && state.view === "grid";
   const checks = !state.search && !state.trashView;
   const empty = $("#empty");
@@ -458,7 +588,13 @@ async function onRowsClick(ev) {
       openEditor(path, el.dataset.cat);
       break;
     case "share":
-      shareEntry(path);
+      shareEntry(path, false);
+      break;
+    case "drop":
+      shareEntry(path, true);
+      break;
+    case "extract":
+      extractZip(path);
       break;
     case "copy":
       copyEntryPath(path);
@@ -621,10 +757,10 @@ async function makeFile() {
   } catch (e) { flashErr(e); }
 }
 
-function uploadGroup(targetDir, files, onProgress) {
+function uploadGroup(targetDir, items, onProgress) {
   return new Promise((resolve, reject) => {
     const fd = new FormData();
-    for (const f of files) fd.append("file", f, f.name);
+    for (const it of items) fd.append("file", it.file, it.name || it.file.name);
     const xhr = new XMLHttpRequest();
     xhr.open("POST", "/api/upload?path=" + encodeURIComponent(targetDir));
     xhr.upload.onprogress = (ev) => {
@@ -646,13 +782,26 @@ function uploadGroup(targetDir, files, onProgress) {
 
 async function uploadItems(items) {
   if (!items.length) return;
-  const existing = new Map(state.entries.filter((e) => !e.dir).map((e) => [e.name, e]));
-  const dups = items.filter((it) => !it.dir && existing.has(it.file.name));
+  items = items.map((it) => ({ file: it.file, dir: it.dir || "", name: it.file.name }));
+  const existing = new Set(state.entries.filter((e) => !e.dir).map((e) => e.name.toLowerCase()));
+  const dups = items.filter((it) => !it.dir && existing.has(it.name.toLowerCase()));
   if (dups.length) {
-    const names = dups.map((it) => it.file.name).join(", ");
+    const names = dups.map((it) => it.name).join(", ");
     if (!confirm(t("overwriteConfirm", { names }))) {
-      const skip = new Set(dups.map((it) => it.file.name));
-      items = items.filter((it) => it.dir || !skip.has(it.file.name));
+      const used = new Set(existing);
+      for (const it of dups) {
+        const dot = it.name.lastIndexOf(".");
+        const stem = dot > 0 ? it.name.slice(0, dot) : it.name;
+        const ext = dot > 0 ? it.name.slice(dot) : "";
+        let candidate = it.name;
+        let n = 1;
+        while (used.has(candidate.toLowerCase())) {
+          candidate = `${stem} (${n})${ext}`;
+          n++;
+        }
+        used.add(candidate.toLowerCase());
+        it.name = candidate;
+      }
     }
   }
   if (!items.length) return;
@@ -660,7 +809,7 @@ async function uploadItems(items) {
   for (const it of items) {
     const dir = it.dir || "";
     if (!groups.has(dir)) groups.set(dir, []);
-    groups.get(dir).push(it.file);
+    groups.get(dir).push(it);
   }
   const totalBytes = items.reduce((sum, it) => sum + (it.file.size || 0), 0) || 1;
   let doneBytes = 0;
@@ -668,13 +817,13 @@ async function uploadItems(items) {
   btn.disabled = true;
   flash(t("uploadProgress", { n: 0 }));
   try {
-    for (const [dir, files] of groups) {
+    for (const [dir, group] of groups) {
       const target = join(state.path, dir);
-      await uploadGroup(target, files, (loaded) => {
+      await uploadGroup(target, group, (loaded) => {
         const pct = Math.min(100, Math.round((doneBytes + loaded) / totalBytes * 100));
         flash(t("uploadProgress", { n: pct }));
       });
-      doneBytes += files.reduce((sum, f) => sum + (f.size || 0), 0);
+      doneBytes += group.reduce((sum, it) => sum + (it.file.size || 0), 0);
     }
     await load(state.path);
   } catch (e) {
@@ -910,6 +1059,17 @@ function markText(text, q) {
   return out + esc(src.slice(last));
 }
 
+function updateSearchHistory() {
+  const dl = $("#searchHistory");
+  if (dl) dl.innerHTML = state.searches.map((s) => `<option value="${esc(s)}"></option>`).join("");
+}
+
+function rememberSearch(q) {
+  state.searches = [q, ...state.searches.filter((s) => s !== q)].slice(0, 8);
+  setList(PREF_KEYS.searches, state.searches);
+  updateSearchHistory();
+}
+
 async function runSearch(q) {
   state.search = q;
   state.trashView = false;
@@ -926,6 +1086,7 @@ async function runSearch(q) {
     flashErr(e);
     return;
   }
+  rememberSearch(q);
   showBrowse();
   $("#list").hidden = hits.length === 0;
   $("#grid").hidden = true;
@@ -967,6 +1128,7 @@ function updateControls() {
   $("#trashBtn").textContent = state.trashView ? t("back") : t("trash");
   $("#emptyTrash").hidden = !state.trashView;
   $("#newFile").hidden = hideSort;
+  $("#sharesBtn").hidden = hideSort;
   $("#sort").hidden = hideSort;
   $("#view").hidden = hideSort;
   $("#view").textContent = state.view === "grid" ? t("listView") : t("gridView");
@@ -976,6 +1138,25 @@ function updateControls() {
     `<option value="${v}"${v === state.sort ? " selected" : ""}>${esc(label)}</option>`).join("");
   $("#sort").value = state.sort;
   $("#thDate").textContent = state.trashView ? t("deleted") : t("colModified");
+  document.querySelectorAll("#list th[data-sort]").forEach((th) => {
+    if (!hideSort && th.dataset.sort === state.sort) {
+      th.setAttribute("aria-sort", state.sortDir === "asc" ? "ascending" : "descending");
+    } else {
+      th.removeAttribute("aria-sort");
+    }
+  });
+  const filters = $("#filters");
+  filters.hidden = !searchMode;
+  if (searchMode) {
+    const toks = state.search.toLowerCase().split(/\s+/).filter(Boolean);
+    filters.querySelectorAll("[data-add]").forEach((b) => {
+      b.classList.toggle("active", toks.includes(b.dataset.add.toLowerCase()));
+    });
+    const scope = $("#scopeBtn");
+    scope.hidden = !state.path;
+    const inTok = state.path ? "in:" + state.path.toLowerCase() : "";
+    scope.classList.toggle("active", !!state.path && toks.includes(inTok));
+  }
   updateQuick();
   if (hideSort) $("#quick").hidden = true;
   updateBulk();
@@ -1088,25 +1269,46 @@ $("#file").onchange = (ev) => {
   uploadItems([...ev.target.files].map((file) => ({ file, dir: "" })));
   ev.target.value = "";
 };
+$("#photoBtn").onclick = () => $("#photo").click();
+$("#photo").onchange = (ev) => {
+  uploadItems([...ev.target.files].map((file) => ({ file, dir: "" })));
+  ev.target.value = "";
+};
 $("#rows").onclick = onRowsClick;
 $("#grid").onclick = onRowsClick;
-$("#rows").addEventListener("change", (ev) => {
+
+function onSelClick(ev) {
   const cb = ev.target.closest("input.sel");
   if (!cb) return;
-  if (cb.checked) state.selected.add(cb.dataset.sel);
-  else state.selected.delete(cb.dataset.sel);
+  const path = cb.dataset.sel;
+  const checked = cb.checked;
+  if (ev.shiftKey && state.lastSel && state.lastSel !== path) {
+    const paths = state.visible.map((e) => e.path);
+    const a = paths.indexOf(state.lastSel);
+    const b = paths.indexOf(path);
+    if (a >= 0 && b >= 0) {
+      const lo = Math.min(a, b);
+      const hi = Math.max(a, b);
+      for (let i = lo; i <= hi; i++) {
+        if (checked) state.selected.add(paths[i]);
+        else state.selected.delete(paths[i]);
+      }
+      state.lastSel = path;
+      applySelection();
+      return;
+    }
+  }
+  if (checked) state.selected.add(path);
+  else state.selected.delete(path);
+  state.lastSel = path;
   updateBulk();
-});
-$("#grid").addEventListener("change", (ev) => {
-  const cb = ev.target.closest("input.sel");
-  if (!cb) return;
-  if (cb.checked) state.selected.add(cb.dataset.sel);
-  else state.selected.delete(cb.dataset.sel);
-  updateBulk();
-});
+}
+
+$("#rows").addEventListener("click", onSelClick);
+$("#grid").addEventListener("click", onSelClick);
 $("#checkAll").onchange = (ev) => {
   if (ev.target.checked) {
-    for (const e of state.entries) state.selected.add(e.path);
+    for (const e of state.visible) state.selected.add(e.path);
   } else {
     state.selected.clear();
   }
@@ -1115,6 +1317,7 @@ $("#checkAll").onchange = (ev) => {
 $("#zipSel").onclick = () => {
   if (state.selected.size) window.location.href = zipURL([...state.selected]);
 };
+$("#moveSel").onclick = moveSelected;
 $("#delSel").onclick = async () => {
   const paths = [...state.selected];
   if (!paths.length || !confirm(t("deleteSelectedConfirm", { n: paths.length }))) return;
@@ -1135,14 +1338,31 @@ $("#clearSel").onclick = () => {
   state.selected.clear();
   applySelection();
 };
-$("#sort").onchange = (ev) => {
-  state.sort = ev.target.value;
-  setPref(PREF_KEYS.sort, state.sort);
+function setSortField(field, dir) {
+  state.sort = field;
+  state.sortDir = dir;
+  setPref(PREF_KEYS.sort, field);
+  setPref(PREF_KEYS.sortDir, dir);
   if (!state.search && !state.trashView) {
     renderRows(state.entries);
     updateControls();
   }
+}
+
+$("#sort").onchange = (ev) => {
+  const field = ev.target.value;
+  setSortField(field, field === "name" ? "asc" : "desc");
 };
+$("#list thead").addEventListener("click", (ev) => {
+  const th = ev.target.closest("th[data-sort]");
+  if (!th || state.trashView || state.search) return;
+  const field = th.dataset.sort;
+  if (state.sort === field) {
+    setSortField(field, state.sortDir === "asc" ? "desc" : "asc");
+  } else {
+    setSortField(field, field === "name" ? "asc" : "desc");
+  }
+});
 $("#view").onclick = () => {
   state.view = state.view === "grid" ? "list" : "grid";
   setPref(PREF_KEYS.view, state.view);
@@ -1154,6 +1374,65 @@ $("#trashBtn").onclick = () => {
   else showTrash();
 };
 $("#emptyTrash").onclick = emptyTrash;
+$("#sharesBtn").onclick = showShares;
+$("#sharesClose").onclick = () => $("#sharesDlg").close();
+$("#sharesDlg").addEventListener("click", (ev) => {
+  if (ev.target === $("#sharesDlg")) $("#sharesDlg").close();
+});
+$("#sharesList").onclick = async (ev) => {
+  const btn = ev.target.closest("[data-share-act]");
+  if (!btn) return;
+  if (btn.dataset.shareAct === "copy") {
+    const ok = await copyText(btn.dataset.url);
+    if (ok) flash(t("shareCopied"));
+    else prompt(t("shareLink"), btn.dataset.url);
+  } else if (btn.dataset.shareAct === "revoke") {
+    try {
+      await api("/api/shares/revoke", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: btn.dataset.id }),
+      });
+      await refreshShares();
+    } catch (e) { flashErr(e); }
+  }
+};
+$("#historyBtn").onclick = openHistory;
+$("#historyClose").onclick = () => $("#historyDlg").close();
+$("#historyDlg").addEventListener("click", (ev) => {
+  if (ev.target === $("#historyDlg")) $("#historyDlg").close();
+});
+$("#historyList").onclick = (ev) => {
+  const btn = ev.target.closest("[data-history-id]");
+  if (btn) restoreHistory(btn.dataset.historyId);
+};
+$("#filters").onclick = (ev) => {
+  const cur = () => $("#q").value.trim().split(/\s+/).filter(Boolean);
+  if (ev.target.id === "scopeBtn") {
+    if (!state.path) return;
+    const tok = "in:" + state.path;
+    const toks = cur();
+    const idx = toks.findIndex((x) => x.toLowerCase() === tok.toLowerCase());
+    if (idx >= 0) toks.splice(idx, 1);
+    else toks.push(tok);
+    const q = toks.join(" ");
+    $("#q").value = q;
+    clearTimeout(searchTimer);
+    runSearch(q);
+    return;
+  }
+  const btn = ev.target.closest("[data-add]");
+  if (!btn) return;
+  const add = btn.dataset.add;
+  const toks = cur();
+  const idx = toks.findIndex((x) => x.toLowerCase() === add.toLowerCase());
+  if (idx >= 0) toks.splice(idx, 1);
+  else toks.push(add);
+  const q = toks.join(" ");
+  $("#q").value = q;
+  clearTimeout(searchTimer);
+  runSearch(q);
+};
 $("#rows").addEventListener("click", (ev) => {
   const el = ev.target.closest("[data-hit]");
   if (!el) return;
@@ -1216,7 +1495,7 @@ document.addEventListener("keydown", (ev) => {
     else if (ev.key === "ArrowRight") { ev.preventDefault(); stepLightbox(1); }
     return;
   }
-  if ($("#infoDlg").open) return;
+  if ($("#infoDlg").open || $("#historyDlg").open || $("#sharesDlg").open) return;
   const el = document.activeElement;
   const tag = el && el.tagName;
   const typing = tag === "INPUT" || tag === "TEXTAREA" || (el && el.isContentEditable);
@@ -1285,9 +1564,34 @@ document.addEventListener("paste", (ev) => {
   }
 });
 
+let refreshBusy = false;
+
+async function refreshCurrent() {
+  if (refreshBusy || document.hidden || state.editing || state.search || state.trashView) return;
+  if (!$("#lightbox").hidden || $("#infoDlg").open || $("#historyDlg").open || $("#sharesDlg").open) return;
+  const pathAtStart = state.path;
+  refreshBusy = true;
+  try {
+    const entries = await api("/api/list?path=" + encodeURIComponent(pathAtStart));
+    if (state.path !== pathAtStart || state.editing || state.search || state.trashView) return;
+    const sig = (arr) => JSON.stringify(arr.map((e) => [e.name, e.dir, e.size, e.mod, e.cat]));
+    if (sig(entries) === sig(state.entries)) return;
+    const keep = new Set(entries.map((e) => e.path));
+    state.selected = new Set([...state.selected].filter((p) => keep.has(p)));
+    renderRows(entries);
+    updateControls();
+  } catch (_) {
+  } finally {
+    refreshBusy = false;
+  }
+}
+
+updateSearchHistory();
+
 if ("serviceWorker" in navigator) {
   navigator.serviceWorker.register("/sw.js").catch(() => {});
 }
 
 load(pathFromURL());
 showVersion();
+setInterval(refreshCurrent, 5000);

@@ -32,11 +32,20 @@ database, no auth. Put Cloudflare in front for access control.
   overwrite confirmation. Drag rows onto folders to move them.
 - Dark mode, list/grid gallery with image thumbnails, **lightbox** preview,
   sorting and multi-select.
-- **New file** (`.txt`/`.md`), **paste to upload** from clipboard, **favorites
-  and recent** folders in the toolbar, **markdown toolbar** with word count.
+- **Favorites and recent** folders in the toolbar, **markdown toolbar** with
+  word count.
 - **Copy path**, **file info** (size, modified, type, SHA-256) and
-  **read-only share links** for a file or folder, signed with HMAC.
-- Trash auto-purges after `BUCKET_TRASH_DAYS` (default 30).
+  **read-only share links** for a file or folder, signed with HMAC. Share
+  links support per-link TTL, optional password, active-share list/revoke,
+  folder ZIP download and **upload-only drop box links**.
+- **Version history** for text/markdown saves (last 10 snapshots) with restore.
+- **Extract ZIP** uploads into a sibling folder, with zip-slip and size limits.
+- **New file**, **paste upload**, **camera upload** on mobile, PWA share target.
+- Search filter chips (`*.md`, `*.txt`, `>1 MB`), current-folder scope and
+  recent searches. Sortable table headers, shift-select range, bulk move.
+- Trash auto-purges after `BUCKET_TRASH_DAYS` (default 30); restoring on
+  conflict renames to `file (1).ext`. Hidden activity log in
+  `.fb-activity.log` and `GET /api/activity`.
 - UI in 10 languages: English, Ελληνικά, Deutsch, Français, Español, Italiano,
   Português, Русский, 中文, 日本語. Auto-detects the browser language; the
   header picker saves the choice locally. API errors are localized too.
