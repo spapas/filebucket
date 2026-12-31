@@ -11,6 +11,8 @@ database, no auth. Put Cloudflare in front for access control.
 
 ![Dark mode](screenshots/dark.png)
 
+![Styled in-app dialog](screenshots/dialog.png)
+
 <img src="screenshots/mobile.png" alt="Mobile card layout" width="300">
 
 ## Features
@@ -34,6 +36,8 @@ database, no auth. Put Cloudflare in front for access control.
   sorting and multi-select.
 - **Favorites and recent** folders in the toolbar, **markdown toolbar** with
   word count.
+- **Styled in-app dialogs** for new file/folder, rename, delete, move, share
+  and overwrite prompts; no native browser prompt/confirm boxes.
 - **Copy path**, **file info** (size, modified, type, SHA-256) and
   **read-only share links** for a file or folder, signed with HMAC. Share
   links support per-link TTL, optional password, active-share list/revoke,

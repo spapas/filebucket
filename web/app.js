@@ -136,27 +136,28 @@ async function copyText(text) {
 }
 
 async function shareEntry(path, drop) {
-  const ttlRaw = prompt(t("shareTtlPrompt"), "");
-  if (ttlRaw === null) return;
+  const form = await askForm(drop ? t("dropLink") : t("share"), [
+    { name: "ttl", label: t("shareTtlPrompt"), value: "" },
+    { name: "password", label: t("sharePasswordPrompt"), value: "", type: "password" },
+  ]);
+  if (!form) return;
   let ttlHours = 0;
-  if (ttlRaw.trim()) {
-    ttlHours = parseInt(ttlRaw.trim(), 10);
+  if (form.ttl.trim()) {
+    ttlHours = parseInt(form.ttl.trim(), 10);
     if (!Number.isFinite(ttlHours) || ttlHours <= 0) {
       flash(errorText("bad path"));
       return;
     }
   }
-  const password = prompt(t("sharePasswordPrompt"), "");
-  if (password === null) return;
   try {
     const out = await api("/api/share", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ path, drop: !!drop, ttlHours, password }),
+      body: JSON.stringify({ path, drop: !!drop, ttlHours, password: form.password }),
     });
     const copied = await copyText(out.url);
     if (copied) flash(t("shareCopied"));
-    else prompt(t("shareLink"), out.url);
+    else showValue(t("shareLink"), t("infoPath"), out.url);
   } catch (e) { flashErr(e); }
 }
 
@@ -193,7 +194,8 @@ async function refreshShares() {
 }
 
 async function restoreHistory(id) {
-  if (!state.editing || !confirm(t("restoreConfirm"))) return;
+  if (!state.editing) return;
+  if (!await askConfirm(t("restore"), t("restoreConfirm"))) return;
   try {
     const out = await api("/api/history/restore", {
       method: "POST",
@@ -247,7 +249,7 @@ async function extractZip(path) {
 async function moveSelected() {
   const paths = [...state.selected];
   if (!paths.length) return;
-  const raw = prompt(t("movePrompt"), state.path);
+  const raw = await askText(t("move"), t("movePrompt"), state.path);
   if (raw === null) return;
   const dest = raw.trim().replace(/^\/+|\/+$/g, "");
   try {
@@ -267,7 +269,7 @@ async function moveSelected() {
 
 async function copyEntryPath(path) {
   if (await copyText(path)) flash(t("copied"));
-  else prompt(t("copyPath"), path);
+  else showValue(t("copyPath"), t("infoPath"), path);
 }
 
 async function showInfo(path) {
@@ -325,6 +327,103 @@ function errorText(msg) {
 
 function flashErr(e) {
   flash(errorText(e && e.message ? e.message : e));
+}
+
+function askConfirm(title, message, opts = {}) {
+  const dlg = $("#askDlg");
+  const fields = $("#askFields");
+  const ok = $("#askOk");
+  const cancel = $("#askCancel");
+  const close = $("#askClose");
+  $("#askTitle").textContent = title;
+  fields.innerHTML = message ? `<p class="ask-msg">${esc(message)}</p>` : "";
+  ok.textContent = opts.okLabel || t("ok");
+  ok.className = opts.danger ? "danger" : "primary";
+  cancel.hidden = !!opts.hideCancel;
+  cancel.textContent = t("cancel");
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (val) => {
+      if (done) return;
+      done = true;
+      ok.onclick = null;
+      cancel.onclick = null;
+      close.onclick = null;
+      dlg.onclick = null;
+      dlg.oncancel = null;
+      if (dlg.open) dlg.close();
+      resolve(val);
+    };
+    ok.onclick = () => finish(true);
+    cancel.onclick = () => finish(false);
+    close.onclick = () => finish(false);
+    dlg.onclick = (ev) => { if (ev.target === dlg) finish(false); };
+    dlg.oncancel = (ev) => { ev.preventDefault(); finish(false); };
+    if (dlg.open) dlg.close();
+    dlg.showModal();
+    ok.focus();
+  });
+}
+
+function askForm(title, defs, opts = {}) {
+  const dlg = $("#askDlg");
+  const fields = $("#askFields");
+  const ok = $("#askOk");
+  const cancel = $("#askCancel");
+  const close = $("#askClose");
+  $("#askTitle").textContent = title;
+  fields.innerHTML = defs.map((f, i) =>
+    `<label>${esc(f.label)}<input id="askField${i}" type="${esc(f.type || "text")}" value="${esc(f.value || "")}" placeholder="${esc(f.placeholder || "")}"${f.readonly ? " readonly" : ""}></label>`).join("");
+  ok.textContent = opts.okLabel || t("ok");
+  ok.className = "primary";
+  cancel.hidden = !!opts.hideCancel;
+  cancel.textContent = t("cancel");
+  return new Promise((resolve) => {
+    let done = false;
+    const read = () => {
+      const out = {};
+      defs.forEach((f, i) => { out[f.name] = $("#askField" + i).value; });
+      return out;
+    };
+    const finish = (val) => {
+      if (done) return;
+      done = true;
+      ok.onclick = null;
+      cancel.onclick = null;
+      close.onclick = null;
+      dlg.onclick = null;
+      dlg.oncancel = null;
+      fields.onkeydown = null;
+      if (dlg.open) dlg.close();
+      resolve(val);
+    };
+    ok.onclick = () => finish(read());
+    cancel.onclick = () => finish(null);
+    close.onclick = () => finish(null);
+    dlg.onclick = (ev) => { if (ev.target === dlg) finish(null); };
+    dlg.oncancel = (ev) => { ev.preventDefault(); finish(null); };
+    fields.onkeydown = (ev) => {
+      if (ev.key === "Enter") { ev.preventDefault(); ok.click(); }
+    };
+    if (dlg.open) dlg.close();
+    dlg.showModal();
+    const first = $("#askField0");
+    if (first) {
+      first.focus();
+      if (!defs[0].readonly) first.select();
+    } else {
+      ok.focus();
+    }
+  });
+}
+
+async function askText(title, label, value) {
+  const out = await askForm(title, [{ name: "value", label, value: value || "" }]);
+  return out ? out.value : null;
+}
+
+function showValue(title, label, value) {
+  return askForm(title, [{ name: "value", label, value, readonly: true }], { okLabel: t("close"), hideCancel: true });
 }
 
 async function api(url, opts) {
@@ -621,7 +720,7 @@ async function onRowsClick(ev) {
 }
 
 async function renameEntry(path, name) {
-  const next = prompt(t("newNamePrompt"), name);
+  const next = await askText(t("rename"), t("newNamePrompt"), name);
   if (!next || next === name) return;
   const to = join(parent(path), next.trim());
   try {
@@ -635,7 +734,7 @@ async function renameEntry(path, name) {
 }
 
 async function deleteEntry(path) {
-  if (!confirm(t("deleteConfirm", { path }))) return;
+  if (!await askConfirm(t("del"), t("deleteConfirm", { path }), { danger: true })) return;
   try {
     await api("/api/delete", {
       method: "POST",
@@ -706,7 +805,7 @@ async function restoreEntry(id) {
 }
 
 async function purgeEntry(id, path) {
-  if (!confirm(t("purgeConfirm", { path }))) return;
+  if (!await askConfirm(t("purge"), t("purgeConfirm", { path }), { danger: true })) return;
   try {
     await api("/api/trash/purge", {
       method: "POST",
@@ -718,7 +817,7 @@ async function purgeEntry(id, path) {
 }
 
 async function emptyTrash() {
-  if (!confirm(t("emptyTrashConfirm"))) return;
+  if (!await askConfirm(t("emptyTrash"), t("emptyTrashConfirm"), { danger: true })) return;
   try {
     await api("/api/trash/empty", { method: "POST" });
     await showTrash();
@@ -728,7 +827,7 @@ async function emptyTrash() {
 // ---- folder + upload -----------------------------------------------------
 
 async function makeFolder() {
-  const name = prompt(t("folderPrompt"));
+  const name = await askText(t("newFolder"), t("folderPrompt"), "");
   if (!name || !name.trim()) return;
   try {
     await api("/api/mkdir", {
@@ -741,7 +840,7 @@ async function makeFolder() {
 }
 
 async function makeFile() {
-  let name = prompt(t("fileNamePrompt"), "note.md");
+  let name = await askText(t("newFile"), t("fileNamePrompt"), "note.md");
   if (!name || !name.trim()) return;
   name = name.trim();
   if (!name.includes(".")) name += ".md";
@@ -787,7 +886,7 @@ async function uploadItems(items) {
   const dups = items.filter((it) => !it.dir && existing.has(it.name.toLowerCase()));
   if (dups.length) {
     const names = dups.map((it) => it.name).join(", ");
-    if (!confirm(t("overwriteConfirm", { names }))) {
+    if (!await askConfirm(t("upload"), t("overwriteConfirm", { names }))) {
       const used = new Set(existing);
       for (const it of dups) {
         const dot = it.name.lastIndexOf(".");
@@ -947,7 +1046,7 @@ async function openEditor(path, cat) {
     let draft = null;
     try { draft = JSON.parse(raw); } catch (_) {}
     if (draft && typeof draft.text === "string" && draft.text !== data.text) {
-      if (confirm(t("draftRestore"))) text = draft.text;
+      if (await askConfirm(t("edit"), t("draftRestore"))) text = draft.text;
       else clearDraft(path);
     } else {
       clearDraft(path);
@@ -986,7 +1085,7 @@ async function saveEditor() {
       out = await putText(path, text, state.editing.etag);
     } catch (e) {
       if (e.status !== 409) throw e;
-      if (!confirm(t("conflictConfirm"))) return;
+      if (!await askConfirm(t("save"), t("conflictConfirm"))) return;
       out = await putText(path, text, "");
     }
     state.editing.saved = text;
@@ -1320,7 +1419,7 @@ $("#zipSel").onclick = () => {
 $("#moveSel").onclick = moveSelected;
 $("#delSel").onclick = async () => {
   const paths = [...state.selected];
-  if (!paths.length || !confirm(t("deleteSelectedConfirm", { n: paths.length }))) return;
+  if (!paths.length || !await askConfirm(t("del"), t("deleteSelectedConfirm", { n: paths.length }), { danger: true })) return;
   try {
     for (const p of paths) {
       await api("/api/delete", {
@@ -1385,7 +1484,7 @@ $("#sharesList").onclick = async (ev) => {
   if (btn.dataset.shareAct === "copy") {
     const ok = await copyText(btn.dataset.url);
     if (ok) flash(t("shareCopied"));
-    else prompt(t("shareLink"), btn.dataset.url);
+    else showValue(t("shareLink"), t("infoPath"), btn.dataset.url);
   } else if (btn.dataset.shareAct === "revoke") {
     try {
       await api("/api/shares/revoke", {
@@ -1438,9 +1537,9 @@ $("#rows").addEventListener("click", (ev) => {
   if (!el) return;
   openFile(el.dataset.hit, el.dataset.cat);
 });
-$("#back").onclick = () => {
+$("#back").onclick = async () => {
   if (state.editing && $("#edText").value !== state.editing.saved) {
-    if (!confirm(t("discardConfirm"))) return;
+    if (!await askConfirm(t("back"), t("discardConfirm"), { okLabel: t("ok") })) return;
   }
   if (state.editing) clearDraft(state.editing.path);
   state.editing = null;

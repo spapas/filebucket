@@ -71,6 +71,7 @@ const i18n = (() => {
       shares: "Active shares", revoke: "Revoke", shareEmpty: "No active shares.",
       history: "History", historyEmpty: "No saved versions.", restoreConfirm: "Restore this version?",
       extract: "Extract", move: "Move", movePrompt: "Destination folder:", thisFolder: "This folder", photoUpload: "Photo",
+      ok: "OK", cancel: "Cancel",
     },
     el: {
       searchPlaceholder: "Αναζήτηση αρχείων…",
@@ -125,6 +126,7 @@ const i18n = (() => {
       shares: "Ενεργές κοινοποιήσεις", revoke: "Ανάκληση", shareEmpty: "Δεν υπάρχουν ενεργές κοινοποιήσεις.",
       history: "Ιστορικό", historyEmpty: "Δεν υπάρχουν αποθηκευμένες εκδόσεις.", restoreConfirm: "Επαναφορά αυτής της έκδοσης;",
       extract: "Αποσυμπίεση", move: "Μετακίνηση", movePrompt: "Φάκελος προορισμού:", thisFolder: "Αυτός ο φάκελος", photoUpload: "Φωτογραφία",
+      ok: "Εντάξει", cancel: "Άκυρο",
     },
     de: {
       searchPlaceholder: "Dateien suchen…",
@@ -179,6 +181,7 @@ const i18n = (() => {
       shares: "Aktive Freigaben", revoke: "Widerrufen", shareEmpty: "Keine aktiven Freigaben.",
       history: "Verlauf", historyEmpty: "Keine gespeicherten Versionen.", restoreConfirm: "Diese Version wiederherstellen?",
       extract: "Entpacken", move: "Verschieben", movePrompt: "Zielordner:", thisFolder: "Dieser Ordner", photoUpload: "Foto",
+      ok: "OK", cancel: "Abbrechen",
     },
     fr: {
       searchPlaceholder: "Rechercher des fichiers…",
@@ -233,6 +236,7 @@ const i18n = (() => {
       shares: "Partages actifs", revoke: "Révoquer", shareEmpty: "Aucun partage actif.",
       history: "Historique", historyEmpty: "Aucune version enregistrée.", restoreConfirm: "Restaurer cette version ?",
       extract: "Extraire", move: "Déplacer", movePrompt: "Dossier de destination :", thisFolder: "Ce dossier", photoUpload: "Photo",
+      ok: "OK", cancel: "Annuler",
     },
     es: {
       searchPlaceholder: "Buscar archivos…",
@@ -287,6 +291,7 @@ const i18n = (() => {
       shares: "Compartidos activos", revoke: "Revocar", shareEmpty: "No hay compartidos activos.",
       history: "Historial", historyEmpty: "No hay versiones guardadas.", restoreConfirm: "¿Restaurar esta versión?",
       extract: "Extraer", move: "Mover", movePrompt: "Carpeta de destino:", thisFolder: "Esta carpeta", photoUpload: "Foto",
+      ok: "Aceptar", cancel: "Cancelar",
     },
     it: {
       searchPlaceholder: "Cerca file…",
@@ -341,6 +346,7 @@ const i18n = (() => {
       shares: "Condivisioni attive", revoke: "Revoca", shareEmpty: "Nessuna condivisione attiva.",
       history: "Cronologia", historyEmpty: "Nessuna versione salvata.", restoreConfirm: "Ripristinare questa versione?",
       extract: "Estrai", move: "Sposta", movePrompt: "Cartella di destinazione:", thisFolder: "Questa cartella", photoUpload: "Foto",
+      ok: "OK", cancel: "Annulla",
     },
     pt: {
       searchPlaceholder: "Pesquisar arquivos…",
@@ -395,6 +401,7 @@ const i18n = (() => {
       shares: "Compartilhamentos ativos", revoke: "Revogar", shareEmpty: "Nenhum compartilhamento ativo.",
       history: "Histórico", historyEmpty: "Nenhuma versão salva.", restoreConfirm: "Restaurar esta versão?",
       extract: "Extrair", move: "Mover", movePrompt: "Pasta de destino:", thisFolder: "Esta pasta", photoUpload: "Foto",
+      ok: "OK", cancel: "Cancelar",
     },
     ru: {
       searchPlaceholder: "Поиск файлов…",
@@ -449,6 +456,7 @@ const i18n = (() => {
       shares: "Активные ссылки", revoke: "Отозвать", shareEmpty: "Нет активных ссылок.",
       history: "История", historyEmpty: "Нет сохранённых версий.", restoreConfirm: "Восстановить эту версию?",
       extract: "Распаковать", move: "Переместить", movePrompt: "Папка назначения:", thisFolder: "Эта папка", photoUpload: "Фото",
+      ok: "ОК", cancel: "Отмена",
     },
     zh: {
       searchPlaceholder: "搜索文件…",
@@ -503,6 +511,7 @@ const i18n = (() => {
       shares: "活动分享", revoke: "撤销", shareEmpty: "没有活动分享。",
       history: "历史记录", historyEmpty: "没有保存的版本。", restoreConfirm: "恢复此版本？",
       extract: "解压", move: "移动", movePrompt: "目标文件夹：", thisFolder: "当前文件夹", photoUpload: "照片",
+      ok: "确定", cancel: "取消",
     },
     ja: {
       searchPlaceholder: "ファイルを検索…",
@@ -557,6 +566,7 @@ const i18n = (() => {
       shares: "有効な共有", revoke: "取り消す", shareEmpty: "有効な共有はありません。",
       history: "履歴", historyEmpty: "保存されたバージョンはありません。", restoreConfirm: "このバージョンを復元しますか？",
       extract: "展開", move: "移動", movePrompt: "移動先フォルダー：", thisFolder: "このフォルダー", photoUpload: "写真",
+      ok: "OK", cancel: "キャンセル",
     },
   };
 
