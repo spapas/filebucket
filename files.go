@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -49,24 +51,26 @@ func (c Category) String() string {
 }
 
 const (
-	maxTextBytes  = 2 << 20
-	dirPerm       = 0o755
-	filePerm      = 0o644
-	hiddenPrefix  = ".fb-"
-	tmpPrefix     = hiddenPrefix + "tmp-"
-	trashDirName  = hiddenPrefix + "trash"
-	trashMetaName = "meta.json"
-	trashDataName = "data"
+	maxTextBytes     = 2 << 20
+	dirPerm          = 0o755
+	filePerm         = 0o644
+	hiddenPrefix     = ".fb-"
+	tmpPrefix        = hiddenPrefix + "tmp-"
+	trashDirName     = hiddenPrefix + "trash"
+	trashMetaName    = "meta.json"
+	trashDataName    = "data"
+	defaultTrashDays = 30
 )
 
 var (
-	ErrBadPath  = errors.New("bad path")
-	ErrNotFound = errors.New("not found")
-	ErrExists   = errors.New("already exists")
-	ErrTooBig   = errors.New("too big")
-	ErrBadType  = errors.New("not a text file")
-	ErrConflict = errors.New("file changed")
-	ErrReadOnly = errors.New("read only")
+	ErrBadPath       = errors.New("bad path")
+	ErrNotFound      = errors.New("not found")
+	ErrExists        = errors.New("already exists")
+	ErrTooBig        = errors.New("too big")
+	ErrBadType       = errors.New("not a text file")
+	ErrConflict      = errors.New("file changed")
+	ErrReadOnly      = errors.New("read only")
+	ErrShareDisabled = errors.New("sharing disabled")
 )
 
 // Entry is one row of a directory listing.
@@ -82,6 +86,7 @@ type Entry struct {
 type Store struct {
 	root      string
 	maxUpload int64
+	trashDays int64
 }
 
 func NewStore(root string, maxUpload int64) (*Store, error) {
@@ -93,11 +98,17 @@ func NewStore(root string, maxUpload int64) (*Store, error) {
 	if real, err := filepath.EvalSymlinks(abs); err == nil {
 		abs = real
 	}
-	return &Store{root: abs, maxUpload: maxUpload}, nil
+	return &Store{root: abs, maxUpload: maxUpload, trashDays: defaultTrashDays}, nil
 }
 
 func (s *Store) Root() string     { return s.root }
 func (s *Store) MaxUpload() int64 { return s.maxUpload }
+
+func (s *Store) SetTrashDays(days int64) {
+	if days > 0 {
+		s.trashDays = days
+	}
+}
 
 // resolve maps a slash-separated relative path to an absolute path inside root.
 // Empty rel is the root. Rejects absolute paths, backslashes and any "..".
@@ -311,8 +322,136 @@ func readTrashMeta(dir string) (trashMeta, error) {
 	return meta, nil
 }
 
+// FileInfoResult is the metadata shown by the file info action.
+type FileInfoResult struct {
+	Name string `json:"name"`
+	Path string `json:"path"`
+	Dir  bool   `json:"dir"`
+	Size int64  `json:"size"`
+	Mod  int64  `json:"mod"`
+	Cat  string `json:"cat,omitempty"`
+	Hash string `json:"hash,omitempty"`
+}
+
+func (s *Store) CreateText(rel string) error {
+	if rel == "" {
+		return ErrBadPath
+	}
+	cat := category(rel)
+	if cat != CatText && cat != CatMarkdown {
+		return ErrBadType
+	}
+	full, err := s.resolve(rel)
+	if err != nil {
+		return err
+	}
+	parentInfo, err := os.Stat(filepath.Dir(full))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return ErrNotFound
+		}
+		return err
+	}
+	if !parentInfo.IsDir() {
+		return ErrBadPath
+	}
+	if _, err := os.Lstat(full); err == nil {
+		return ErrExists
+	}
+	f, err := os.OpenFile(full, os.O_WRONLY|os.O_CREATE|os.O_EXCL, filePerm)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return ErrExists
+		}
+		return err
+	}
+	return f.Close()
+}
+
+func (s *Store) Info(rel string) (FileInfoResult, error) {
+	var out FileInfoResult
+	if rel == "" {
+		return out, ErrBadPath
+	}
+	full, err := s.ResolveExisting(rel)
+	if err != nil {
+		return out, err
+	}
+	info, err := os.Stat(full)
+	if err != nil {
+		return out, err
+	}
+	out = FileInfoResult{
+		Name: info.Name(),
+		Path: filepath.ToSlash(rel),
+		Dir:  info.IsDir(),
+		Size: info.Size(),
+		Mod:  info.ModTime().Unix(),
+	}
+	if out.Dir {
+		return out, nil
+	}
+	out.Cat = category(rel).String()
+	out.Hash, err = hashFile(full)
+	if err != nil {
+		return FileInfoResult{}, err
+	}
+	return out, nil
+}
+
+func hashFile(full string) (string, error) {
+	f, err := os.Open(full)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func (s *Store) purgeExpiredTrash(now time.Time) error {
+	if s.trashDays <= 0 {
+		return nil
+	}
+	cutoff := now.AddDate(0, 0, -int(s.trashDays)).Unix()
+	trash := filepath.Join(s.root, trashDirName)
+	dirs, err := os.ReadDir(trash)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, d := range dirs {
+		if !d.IsDir() || !validTrashID(d.Name()) {
+			continue
+		}
+		idDir := filepath.Join(trash, d.Name())
+		meta, err := readTrashMeta(idDir)
+		if err != nil {
+			continue
+		}
+		deleted := meta.Deleted
+		if deleted == 0 {
+			if fi, err := d.Info(); err == nil {
+				deleted = fi.ModTime().Unix()
+			}
+		}
+		if deleted < cutoff {
+			os.RemoveAll(idDir)
+		}
+	}
+	return nil
+}
+
 func (s *Store) Trash() ([]TrashEntry, error) {
 	trash := filepath.Join(s.root, trashDirName)
+	if err := s.purgeExpiredTrash(time.Now()); err != nil {
+		return nil, err
+	}
 	dirs, err := os.ReadDir(trash)
 	if errors.Is(err, os.ErrNotExist) {
 		return []TrashEntry{}, nil

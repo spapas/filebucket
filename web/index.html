@@ -24,6 +24,8 @@
   <div class="toolbar">
     <nav id="crumbs"></nav>
     <span class="spacer"></span>
+    <select id="quick" hidden data-i18n-title="quickAccess"></select>
+    <button id="newFile" data-i18n="newFile">New file</button>
     <select id="sort" data-i18n-title="sort"></select>
     <button id="view"></button>
     <button id="emptyTrash" hidden data-i18n="emptyTrash">Empty trash</button>
@@ -53,6 +55,15 @@
     <button id="preview" hidden data-i18n="preview">Preview</button>
     <button id="save" class="primary" data-i18n="save">Save</button>
   </div>
+  <div class="md-tools" id="mdTools" hidden>
+    <button type="button" data-md="bold" data-i18n-title="mdBold">B</button>
+    <button type="button" data-md="italic" data-i18n-title="mdItalic">I</button>
+    <button type="button" data-md="heading" data-i18n-title="mdHeading">H</button>
+    <button type="button" data-md="link" data-i18n-title="mdLink">🔗</button>
+    <button type="button" data-md="list" data-i18n-title="mdList">•</button>
+    <button type="button" data-md="code" data-i18n-title="mdCode">&lt;/&gt;</button>
+    <span id="wordCount" class="muted"></span>
+  </div>
   <div class="panes" id="panes">
     <textarea id="edText" spellcheck="false"></textarea>
     <iframe id="edPrev" sandbox="allow-popups allow-popups-to-escape-sandbox" hidden></iframe>
@@ -62,6 +73,21 @@
 <footer class="foot" id="foot" hidden><span id="ver"></span></footer>
 
 <div id="drop" hidden data-i18n="drop">Drop to upload</div>
+
+<div id="lightbox" class="lightbox" hidden>
+  <button id="lbClose" class="lb-btn lb-close" data-i18n-title="close">×</button>
+  <button id="lbPrev" class="lb-btn lb-prev">‹</button>
+  <img id="lbImg" alt="">
+  <button id="lbNext" class="lb-btn lb-next">›</button>
+</div>
+
+<dialog id="infoDlg" class="info-dialog">
+  <div class="info-head">
+    <h3 id="infoTitle" data-i18n="fileInfo">File info</h3>
+    <button id="infoClose" data-i18n-title="close">×</button>
+  </div>
+  <dl id="infoList"></dl>
+</dialog>
 <script src="/i18n.js"></script>
 <script src="/app.js"></script>
 </body>

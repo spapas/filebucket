@@ -30,7 +30,13 @@ database, no auth. Put Cloudflare in front for access control.
   highlighting.
 - Drag files or whole folders onto the page to upload; upload progress and
   overwrite confirmation. Drag rows onto folders to move them.
-- Dark mode, list/grid gallery with image thumbnails, sorting and multi-select.
+- Dark mode, list/grid gallery with image thumbnails, **lightbox** preview,
+  sorting and multi-select.
+- **New file** (`.txt`/`.md`), **paste to upload** from clipboard, **favorites
+  and recent** folders in the toolbar, **markdown toolbar** with word count.
+- **Copy path**, **file info** (size, modified, type, SHA-256) and
+  **read-only share links** for a file or folder, signed with HMAC.
+- Trash auto-purges after `BUCKET_TRASH_DAYS` (default 30).
 - UI in 10 languages: English, Ελληνικά, Deutsch, Français, Español, Italiano,
   Português, Русский, 中文, 日本語. Auto-detects the browser language; the
   header picker saves the choice locally. API errors are localized too.
@@ -50,6 +56,39 @@ BUCKET_ROOT=./data go run .
 | `BUCKET_ADDR` | `:8080` | listen address |
 | `BUCKET_MAX_MB` | `1024` | max upload size |
 | `BUCKET_READONLY` | off | set `1` to reject all writes |
+| `BUCKET_TRASH_DAYS` | `30` | days before trash items auto-purge |
+| `BUCKET_SHARE_SECRET` | empty | HMAC secret; empty disables sharing |
+| `BUCKET_SHARE_HOST` | empty | public share hostname; exposes only `/s/*` |
+| `BUCKET_SHARE_BASE_URL` | empty | optional base URL, e.g. `https://share.example.com` |
+| `BUCKET_SHARE_TTL_HOURS` | `168` | default share link lifetime |
+
+## Sharing
+
+Read-only share links are off unless `BUCKET_SHARE_SECRET` is set. The public
+share hostname serves only `GET /s/<token>`; the admin hostname keeps
+Cloudflare Access in front.
+
+`~/.cloudflared/config.yml`:
+
+```yaml
+ingress:
+  - hostname: files.example.com
+    service: http://localhost:8080
+  - hostname: share.example.com
+    service: http://localhost:8080
+  - service: http_status:404
+```
+
+Put Cloudflare Access only on `files.example.com`, not on
+`share.example.com`. Configure:
+
+```sh
+BUCKET_SHARE_SECRET=<random-long-secret>
+BUCKET_SHARE_HOST=share.example.com
+BUCKET_SHARE_BASE_URL=https://share.example.com
+```
+
+Rotating the secret invalidates all existing share links.
 
 ## Docker
 

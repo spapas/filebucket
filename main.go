@@ -15,32 +15,48 @@ import (
 
 // Config is read once from the environment at startup.
 type Config struct {
-	Root     string
-	Addr     string
-	MaxMB    int64
-	ReadOnly bool
+	Root        string
+	Addr        string
+	MaxMB       int64
+	ReadOnly    bool
+	TrashDays   int64
+	ShareSecret string
+	ShareHost   string
+	ShareBase   string
+	ShareTTL    time.Duration
 }
 
 const (
-	envRoot         = "BUCKET_ROOT"
-	envAddr         = "BUCKET_ADDR"
-	envMaxMB        = "BUCKET_MAX_MB"
-	envReadOnly     = "BUCKET_READONLY"
-	defaultRoot     = "data"
-	defaultAddr     = ":8080"
-	defaultMaxMB    = 1024
-	shutdownTimeout = 5 * time.Second
-	headerTimeout   = 10 * time.Second
-	idleTimeout     = 120 * time.Second
-	maxHeaderBytes  = 64 << 10
+	envRoot          = "BUCKET_ROOT"
+	envAddr          = "BUCKET_ADDR"
+	envMaxMB         = "BUCKET_MAX_MB"
+	envReadOnly      = "BUCKET_READONLY"
+	envTrashDays     = "BUCKET_TRASH_DAYS"
+	envShareSecret   = "BUCKET_SHARE_SECRET"
+	envShareHost     = "BUCKET_SHARE_HOST"
+	envShareBase     = "BUCKET_SHARE_BASE_URL"
+	envShareTTLHours = "BUCKET_SHARE_TTL_HOURS"
+	defaultRoot      = "data"
+	defaultAddr      = ":8080"
+	defaultMaxMB     = 1024
+	defaultShareTTL  = 168
+	shutdownTimeout  = 5 * time.Second
+	headerTimeout    = 10 * time.Second
+	idleTimeout      = 120 * time.Second
+	maxHeaderBytes   = 64 << 10
 )
 
 func loadConfig() Config {
 	return Config{
-		Root:     envOr(envRoot, defaultRoot),
-		Addr:     envOr(envAddr, defaultAddr),
-		MaxMB:    envInt(envMaxMB, defaultMaxMB),
-		ReadOnly: envBool(envReadOnly),
+		Root:        envOr(envRoot, defaultRoot),
+		Addr:        envOr(envAddr, defaultAddr),
+		MaxMB:       envInt(envMaxMB, defaultMaxMB),
+		ReadOnly:    envBool(envReadOnly),
+		TrashDays:   envInt(envTrashDays, defaultTrashDays),
+		ShareSecret: os.Getenv(envShareSecret),
+		ShareHost:   os.Getenv(envShareHost),
+		ShareBase:   os.Getenv(envShareBase),
+		ShareTTL:    time.Duration(envInt(envShareTTLHours, defaultShareTTL)) * time.Hour,
 	}
 }
 
@@ -82,10 +98,18 @@ func main() {
 	if err != nil {
 		log.Fatalf("store: %v", err)
 	}
+	store.SetTrashDays(cfg.TrashDays)
+	_, _ = store.Trash() // purge expired trash on startup
 
 	srv := &http.Server{
-		Addr:              cfg.Addr,
-		Handler:           newRouterCfg(store, routerConfig{ReadOnly: cfg.ReadOnly}),
+		Addr: cfg.Addr,
+		Handler: newRouterCfg(store, routerConfig{
+			ReadOnly:    cfg.ReadOnly,
+			ShareSecret: cfg.ShareSecret,
+			ShareHost:   cfg.ShareHost,
+			ShareBase:   cfg.ShareBase,
+			ShareTTL:    cfg.ShareTTL,
+		}),
 		ReadHeaderTimeout: headerTimeout,
 		IdleTimeout:       idleTimeout,
 		MaxHeaderBytes:    maxHeaderBytes,

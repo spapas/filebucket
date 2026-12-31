@@ -1,11 +1,13 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 )
 
@@ -305,5 +307,90 @@ func TestCategoryMedia(t *testing.T) {
 		if got := category(name).String(); got != want {
 			t.Errorf("category(%q) = %q, want %q", name, got, want)
 		}
+	}
+}
+
+func TestCreateText(t *testing.T) {
+	st := newTestStore(t)
+	if err := st.Mkdir("docs"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateText("docs/note.md"); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(filepath.Join(st.Root(), "docs", "note.md")); err != nil || info.Size() != 0 {
+		t.Fatalf("new file = %v, %v", info, err)
+	}
+	if err := st.CreateText("docs/note.md"); !errors.Is(err, ErrExists) {
+		t.Fatalf("create existing = %v, want ErrExists", err)
+	}
+	if err := st.CreateText("docs/note.bin"); !errors.Is(err, ErrBadType) {
+		t.Fatalf("create binary = %v, want ErrBadType", err)
+	}
+	if err := st.CreateText("missing/note.txt"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("create missing parent = %v, want ErrNotFound", err)
+	}
+	if err := st.CreateText("../evil.txt"); !errors.Is(err, ErrBadPath) {
+		t.Fatalf("create escape = %v, want ErrBadPath", err)
+	}
+	if err := st.CreateText(".fb-hidden.md"); !errors.Is(err, ErrBadPath) {
+		t.Fatalf("create hidden = %v, want ErrBadPath", err)
+	}
+	if err := os.WriteFile(filepath.Join(st.Root(), "docs", "note.md"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateText("docs/note.md"); !errors.Is(err, ErrExists) {
+		t.Fatalf("create existing after write = %v, want ErrExists", err)
+	}
+}
+
+func TestInfoAndHash(t *testing.T) {
+	st := newTestStore(t)
+	os.WriteFile(filepath.Join(st.Root(), "hello.txt"), []byte("hello"), 0o644)
+	info, err := st.Info("hello.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Name != "hello.txt" || info.Path != "hello.txt" || info.Dir || info.Size != 5 || info.Cat != "text" {
+		t.Fatalf("info = %+v", info)
+	}
+	want := "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+	if info.Hash != want {
+		t.Fatalf("hash = %q, want %q", info.Hash, want)
+	}
+	if err := st.Mkdir("docs"); err != nil {
+		t.Fatal(err)
+	}
+	dirInfo, err := st.Info("docs")
+	if err != nil || !dirInfo.Dir || dirInfo.Hash != "" {
+		t.Fatalf("dir info = %+v, %v", dirInfo, err)
+	}
+	if _, err := st.Info("missing.txt"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing info = %v, want ErrNotFound", err)
+	}
+}
+
+func TestTrashAutoPurge(t *testing.T) {
+	st := newTestStore(t)
+	os.WriteFile(filepath.Join(st.Root(), "old.txt"), []byte("old"), 0o644)
+	os.WriteFile(filepath.Join(st.Root(), "new.txt"), []byte("new"), 0o644)
+	if err := st.Delete("old.txt"); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := st.Trash()
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("trash = %+v, %v", entries, err)
+	}
+	oldMeta := trashMeta{Path: "old.txt", Deleted: time.Now().AddDate(0, 0, -31).Unix()}
+	b, _ := json.Marshal(oldMeta)
+	if err := os.WriteFile(filepath.Join(st.Root(), trashDirName, entries[0].ID, trashMetaName), b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Delete("new.txt"); err != nil {
+		t.Fatal(err)
+	}
+	left, err := st.Trash()
+	if err != nil || len(left) != 1 || left[0].Path != "new.txt" {
+		t.Fatalf("after purge = %+v, %v", left, err)
 	}
 }

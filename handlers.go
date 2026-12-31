@@ -16,6 +16,7 @@ import (
 	"path"
 	"runtime/debug"
 	"strings"
+	"time"
 
 	"github.com/yuin/goldmark"
 )
@@ -24,12 +25,20 @@ import (
 var webFS embed.FS
 
 type api struct {
-	store *Store
-	md    goldmark.Markdown
+	store       *Store
+	md          goldmark.Markdown
+	shareSecret []byte
+	shareHost   string
+	shareBase   string
+	shareTTL    time.Duration
 }
 
 type routerConfig struct {
-	ReadOnly bool
+	ReadOnly    bool
+	ShareSecret string
+	ShareHost   string
+	ShareBase   string
+	ShareTTL    time.Duration
 }
 
 func newRouter(st *Store) http.Handler {
@@ -37,7 +46,17 @@ func newRouter(st *Store) http.Handler {
 }
 
 func newRouterCfg(st *Store, cfg routerConfig) http.Handler {
-	a := &api{store: st, md: goldmark.New()}
+	a := &api{
+		store:       st,
+		md:          goldmark.New(),
+		shareSecret: []byte(cfg.ShareSecret),
+		shareHost:   cfg.ShareHost,
+		shareBase:   cfg.ShareBase,
+		shareTTL:    cfg.ShareTTL,
+	}
+	if a.shareTTL <= 0 {
+		a.shareTTL = 7 * 24 * time.Hour
+	}
 	mux := http.NewServeMux()
 
 	sub, err := fs.Sub(webFS, "web")
@@ -51,6 +70,9 @@ func newRouterCfg(st *Store, cfg routerConfig) http.Handler {
 	mux.HandleFunc("GET /api/text", a.readText)
 	mux.HandleFunc("GET /api/trash", a.trash)
 	mux.HandleFunc("GET /api/zip", a.zip)
+	mux.HandleFunc("GET /api/info", a.info)
+	mux.HandleFunc("POST /api/share", a.shareCreate)
+	mux.HandleFunc("GET /s/{token}", a.shareGet)
 	mux.HandleFunc("POST /api/render", a.render)
 	mux.HandleFunc("GET /files", a.file)
 	mux.HandleFunc("GET /healthz", a.health)
@@ -59,6 +81,7 @@ func newRouterCfg(st *Store, cfg routerConfig) http.Handler {
 		readOnly := func(w http.ResponseWriter, r *http.Request) { fail(w, ErrReadOnly) }
 		mux.HandleFunc("PUT /api/text", readOnly)
 		mux.HandleFunc("POST /api/mkdir", readOnly)
+		mux.HandleFunc("POST /api/newfile", readOnly)
 		mux.HandleFunc("POST /api/upload", readOnly)
 		mux.HandleFunc("POST /api/delete", readOnly)
 		mux.HandleFunc("POST /api/rename", readOnly)
@@ -68,6 +91,7 @@ func newRouterCfg(st *Store, cfg routerConfig) http.Handler {
 	} else {
 		mux.HandleFunc("PUT /api/text", a.saveText)
 		mux.HandleFunc("POST /api/mkdir", a.mkdir)
+		mux.HandleFunc("POST /api/newfile", a.newFile)
 		mux.HandleFunc("POST /api/upload", a.upload)
 		mux.HandleFunc("POST /api/delete", a.remove)
 		mux.HandleFunc("POST /api/rename", a.rename)
@@ -76,7 +100,11 @@ func newRouterCfg(st *Store, cfg routerConfig) http.Handler {
 		mux.HandleFunc("POST /api/trash/empty", a.emptyTrash)
 	}
 
-	return logReq(mux)
+	var handler http.Handler = mux
+	if cfg.ShareHost != "" {
+		handler = shareHostGate(handler, cfg.ShareHost)
+	}
+	return logReq(handler)
 }
 
 // logReq logs one line per request with status and duration.
@@ -188,7 +216,7 @@ func fail(w http.ResponseWriter, err error) {
 		status, msg = http.StatusConflict, err.Error()
 	case errors.Is(err, ErrTooBig), errors.As(err, &maxErr):
 		status, msg = http.StatusRequestEntityTooLarge, ErrTooBig.Error()
-	case errors.Is(err, ErrReadOnly):
+	case errors.Is(err, ErrReadOnly), errors.Is(err, ErrShareDisabled):
 		status, msg = http.StatusForbidden, err.Error()
 	case os.IsPermission(err):
 		status, msg = http.StatusForbidden, "forbidden"
@@ -266,6 +294,30 @@ func (a *api) render(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Write(buf.Bytes())
+}
+
+func (a *api) newFile(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Path string `json:"path"`
+	}
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	if err := a.store.CreateText(in.Path); err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, map[string]string{"path": in.Path})
+}
+
+func (a *api) info(w http.ResponseWriter, r *http.Request) {
+	p := r.URL.Query().Get("path")
+	info, err := a.store.Info(p)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, info)
 }
 
 func (a *api) mkdir(w http.ResponseWriter, r *http.Request) {

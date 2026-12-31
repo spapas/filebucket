@@ -230,6 +230,59 @@ func TestReadOnlyMode(t *testing.T) {
 	}
 }
 
+func TestNewFileAndInfoHandlers(t *testing.T) {
+	st, h := newTestServer(t)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/api/newfile", strings.NewReader(`{"path":"note.md"}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("newfile = %d, body=%s", rec.Code, rec.Body)
+	}
+	if info, err := os.Stat(filepath.Join(st.Root(), "note.md")); err != nil || info.Size() != 0 {
+		t.Fatalf("new file = %v, %v", info, err)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/api/newfile", strings.NewReader(`{"path":"note.md"}`)))
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("duplicate newfile = %d, want 409", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/api/newfile", strings.NewReader(`{"path":"x.bin"}`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("bad newfile type = %d, want 400", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/api/info?path=note.md", nil))
+	var info FileInfoResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &info); err != nil || rec.Code != http.StatusOK {
+		t.Fatalf("info = %d %s err=%v", rec.Code, rec.Body, err)
+	}
+	const emptyHash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+	if info.Path != "note.md" || info.Cat != "markdown" || info.Hash != emptyHash || info.Dir {
+		t.Fatalf("info body = %+v", info)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/api/info?path=missing.md", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("missing info = %d, want 404", rec.Code)
+	}
+}
+
+func TestReadOnlyBlocksNewFile(t *testing.T) {
+	st := newTestStore(t)
+	os.WriteFile(filepath.Join(st.Root(), "a.txt"), []byte("hi"), 0o644)
+	h := newRouterCfg(st, routerConfig{ReadOnly: true, ShareSecret: "s"})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/api/newfile", strings.NewReader(`{"path":"a.md"}`)))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("newfile in read-only = %d, want 403", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/api/share", strings.NewReader(`{"path":"a.txt"}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("share in read-only = %d, want 200", rec.Code)
+	}
+}
+
 func TestRenderDropsRawHTML(t *testing.T) {
 	_, h := newTestServer(t)
 	req := httptest.NewRequest("POST", "/api/render", strings.NewReader("# Title\n\n<b>x</b>\n\n[link](https://example.com)"))

@@ -19,6 +19,8 @@ const PREF_KEYS = {
   sort: "filebucket.sort",
   view: "filebucket.view",
   theme: "filebucket.theme",
+  favs: "filebucket.favs",
+  recent: "filebucket.recent",
 };
 const SORTS = new Set(["name", "size", "modified"]);
 const VIEWS = new Set(["list", "grid"]);
@@ -32,6 +34,9 @@ const state = {
   trashView: false,
   selected: new Set(),
   loadSeq: 0,
+  favs: getList(PREF_KEYS.favs),
+  recent: getList(PREF_KEYS.recent),
+  quickItems: [],
   sort: SORTS.has(getPref(PREF_KEYS.sort, "")) ? getPref(PREF_KEYS.sort, "") : "name",
   view: VIEWS.has(getPref(PREF_KEYS.view, "")) ? getPref(PREF_KEYS.view, "") : "list",
 };
@@ -53,6 +58,112 @@ function setPref(key, val) {
   } catch (_) {
     // Storage can be blocked in private mode.
   }
+}
+
+function getList(key) {
+  try {
+    const v = JSON.parse(localStorage.getItem(key) || "[]");
+    return Array.isArray(v) ? v : [];
+  } catch (_) {
+    return [];
+  }
+}
+
+function setList(key, arr) {
+  setPref(key, JSON.stringify(arr));
+}
+
+function isFav(path) {
+  return state.favs.some((f) => f && f.path === path);
+}
+
+function toggleFav(path, dir, cat) {
+  if (isFav(path)) {
+    state.favs = state.favs.filter((f) => f && f.path !== path);
+  } else {
+    state.favs = [{ path, dir: dir === "1", cat: cat || "" }, ...state.favs.filter((f) => f && f.path !== path)];
+  }
+  setList(PREF_KEYS.favs, state.favs);
+  renderRows(state.entries);
+  updateControls();
+}
+
+function recordRecent(path) {
+  if (!path) return;
+  state.recent = [path, ...state.recent.filter((p) => p !== path)].slice(0, 6);
+  setList(PREF_KEYS.recent, state.recent);
+}
+
+function updateQuick() {
+  const sel = $("#quick");
+  const items = [];
+  const seen = new Set();
+  for (const f of state.favs) {
+    if (!f || !f.path || seen.has(f.path)) continue;
+    seen.add(f.path);
+    items.push({ path: f.path, dir: !!f.dir, cat: f.cat || "", fav: true });
+  }
+  for (const p of state.recent) {
+    if (!p || seen.has(p)) continue;
+    seen.add(p);
+    items.push({ path: p, dir: true, cat: "", fav: false });
+  }
+  state.quickItems = items;
+  if (!items.length) {
+    sel.hidden = true;
+    sel.innerHTML = "";
+    return;
+  }
+  sel.hidden = false;
+  sel.innerHTML = `<option value="">${esc(t("quickAccess"))}</option>` + items.map((it) =>
+    `<option value="${esc(it.path)}">${it.fav ? "★ " : "🕘 "}${esc(it.path)}</option>`).join("");
+}
+
+async function copyText(text) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch (_) {}
+  }
+  return false;
+}
+
+async function shareEntry(path) {
+  try {
+    const out = await api("/api/share", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path }),
+    });
+    const copied = await copyText(out.url);
+    if (copied) flash(t("shareCopied"));
+    else prompt(t("shareLink"), out.url);
+  } catch (e) { flashErr(e); }
+}
+
+async function copyEntryPath(path) {
+  if (await copyText(path)) flash(t("copied"));
+  else prompt(t("copyPath"), path);
+}
+
+async function showInfo(path) {
+  let info;
+  try {
+    info = await api("/api/info?path=" + encodeURIComponent(path));
+  } catch (e) { flashErr(e); return; }
+  $("#infoTitle").textContent = info.name || t("fileInfo");
+  const rows = [
+    [t("infoPath"), info.path],
+    [t("colSize"), info.dir ? "—" : fmtSize(info.size)],
+    [t("colModified"), fmtDate(info.mod)],
+  ];
+  if (!info.dir) rows.push([t("infoType"), info.cat || "other"]);
+  if (info.hash) rows.push([t("infoHash"), info.hash]);
+  $("#infoList").innerHTML = rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("");
+  const dlg = $("#infoDlg");
+  if (dlg.showModal) dlg.showModal();
+  else dlg.setAttribute("open", "");
 }
 
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({
@@ -174,6 +285,7 @@ async function load(path, push = false) {
   if (seq !== state.loadSeq) return;
   renderCrumbs(path);
   renderRows(entries);
+  recordRecent(path);
   updateControls();
 }
 
@@ -204,8 +316,18 @@ function sortEntries(entries) {
   return out;
 }
 
+function actionIcons(e) {
+  const fav = isFav(e.path);
+  const favLabel = fav ? t("unfavorite") : t("favorite");
+  return `<button class="icon-act" data-act="share" data-path="${esc(e.path)}" title="${esc(t("share"))}" aria-label="${esc(t("share"))}">↗</button>` +
+    `<button class="icon-act" data-act="copy" data-path="${esc(e.path)}" title="${esc(t("copyPath"))}" aria-label="${esc(t("copyPath"))}">⧉</button>` +
+    `<button class="icon-act${fav ? " fav" : ""}" data-act="fav" data-path="${esc(e.path)}" data-dir="${e.dir ? 1 : 0}" data-cat="${esc(e.cat || "")}" title="${esc(favLabel)}" aria-label="${esc(favLabel)}">${fav ? "★" : "☆"}</button>` +
+    `<button class="icon-act" data-act="info" data-path="${esc(e.path)}" title="${esc(t("fileInfo"))}" aria-label="${esc(t("fileInfo"))}">ⓘ</button>`;
+}
+
 function folderActions(e) {
   return `<a href="${zipURL([e.path])}">ZIP</a>` +
+    actionIcons(e) +
     `<button data-act="rename" data-path="${esc(e.path)}" data-name="${esc(e.name)}">${esc(t("rename"))}</button>` +
     `<button data-act="delete" data-path="${esc(e.path)}">${esc(t("del"))}</button>`;
 }
@@ -219,6 +341,7 @@ function fileActions(e) {
     html += `<a href="${fileURL(e.path)}" target="_blank" rel="noopener">${esc(t("open"))}</a>`;
   }
   html += `<a href="${fileURL(e.path, true)}">${esc(t("download"))}</a>`;
+  html += actionIcons(e);
   html += `<button data-act="rename" data-path="${esc(e.path)}" data-name="${esc(e.name)}">${esc(t("rename"))}</button>`;
   html += `<button data-act="delete" data-path="${esc(e.path)}">${esc(t("del"))}</button>`;
   return html;
@@ -270,9 +393,49 @@ function renderRows(entries) {
   }).join("");
 }
 
+let lb = { paths: [], index: 0 };
+
+function imagePaths() {
+  return state.entries.filter((e) => !e.dir && e.cat === "image").map((e) => e.path);
+}
+
+function renderLightbox() {
+  if (!lb.paths.length) return;
+  const path = lb.paths[lb.index];
+  $("#lbImg").src = fileURL(path);
+  $("#lbImg").alt = baseName(path);
+  $("#lbPrev").hidden = lb.paths.length < 2;
+  $("#lbNext").hidden = lb.paths.length < 2;
+}
+
+function openLightbox(path) {
+  const paths = imagePaths();
+  if (!paths.includes(path)) paths.push(path);
+  lb = { paths, index: Math.max(0, paths.indexOf(path)) };
+  renderLightbox();
+  $("#lightbox").hidden = false;
+  document.body.classList.add("lb-open");
+}
+
+function closeLightbox() {
+  $("#lightbox").hidden = true;
+  $("#lbImg").removeAttribute("src");
+  document.body.classList.remove("lb-open");
+}
+
+function stepLightbox(delta) {
+  if (lb.paths.length < 2) return;
+  lb.index = (lb.index + delta + lb.paths.length) % lb.paths.length;
+  renderLightbox();
+}
+
 function openFile(path, cat) {
   if (cat === "text" || cat === "markdown") {
     openEditor(path, cat);
+    return;
+  }
+  if (cat === "image") {
+    openLightbox(path);
     return;
   }
   if (OPEN_CATS.has(cat)) {
@@ -293,6 +456,18 @@ async function onRowsClick(ev) {
       break;
     case "edit":
       openEditor(path, el.dataset.cat);
+      break;
+    case "share":
+      shareEntry(path);
+      break;
+    case "copy":
+      copyEntryPath(path);
+      break;
+    case "fav":
+      toggleFav(path, el.dataset.dir, el.dataset.cat);
+      break;
+    case "info":
+      showInfo(path);
       break;
     case "rename":
       renameEntry(path, el.dataset.name);
@@ -429,6 +604,23 @@ async function makeFolder() {
   } catch (e) { flashErr(e); }
 }
 
+async function makeFile() {
+  let name = prompt(t("fileNamePrompt"), "note.md");
+  if (!name || !name.trim()) return;
+  name = name.trim();
+  if (!name.includes(".")) name += ".md";
+  const path = join(state.path, name);
+  try {
+    await api("/api/newfile", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path }),
+    });
+    await load(state.path);
+    await openEditor(path, /\.(md|markdown)$/i.test(name) ? "markdown" : "text");
+  } catch (e) { flashErr(e); }
+}
+
 function uploadGroup(targetDir, files, onProgress) {
   return new Promise((resolve, reject) => {
     const fd = new FormData();
@@ -544,6 +736,54 @@ function saveDraft() {
   }, 300);
 }
 
+function updateWordCount() {
+  const text = $("#edText").value.trim();
+  const n = text ? text.split(/\s+/).length : 0;
+  $("#wordCount").textContent = t("wordCount", { n });
+}
+
+function mdWrap(before, after) {
+  const ta = $("#edText");
+  const start = ta.selectionStart;
+  const end = ta.selectionEnd;
+  const val = ta.value;
+  const sel = val.slice(start, end);
+  ta.value = val.slice(0, start) + before + sel + after + val.slice(end);
+  const inner = start + before.length;
+  ta.focus();
+  ta.setSelectionRange(inner, inner + sel.length);
+  saveDraft();
+  updateWordCount();
+}
+
+function mdPrefix(prefix) {
+  const ta = $("#edText");
+  const start = ta.selectionStart;
+  const end = ta.selectionEnd;
+  const val = ta.value;
+  const lineStart = val.lastIndexOf("\n", start - 1) + 1;
+  const nextNL = val.indexOf("\n", end);
+  const lineEnd = nextNL === -1 ? val.length : nextNL;
+  const block = val.slice(lineStart, lineEnd);
+  const replaced = (block || "").split("\n").map((line) => prefix + line).join("\n");
+  ta.value = val.slice(0, lineStart) + replaced + val.slice(lineEnd);
+  ta.focus();
+  ta.setSelectionRange(lineStart, lineStart + replaced.length);
+  saveDraft();
+  updateWordCount();
+}
+
+function applyMd(action) {
+  switch (action) {
+    case "bold": mdWrap("**", "**"); break;
+    case "italic": mdWrap("*", "*"); break;
+    case "code": mdWrap("`", "`"); break;
+    case "link": mdWrap("[", "](https://)"); break;
+    case "heading": mdPrefix("## "); break;
+    case "list": mdPrefix("- "); break;
+  }
+}
+
 async function openEditor(path, cat) {
   let data;
   try {
@@ -572,6 +812,8 @@ async function openEditor(path, cat) {
   $("#panes").classList.remove("split");
   $("#preview").hidden = cat !== "markdown";
   $("#preview").textContent = t("preview");
+  $("#mdTools").hidden = cat !== "markdown";
+  updateWordCount();
   $("#browse").hidden = true;
   $("#editor").hidden = false;
   $("#edText").focus();
@@ -724,6 +966,7 @@ function updateControls() {
   const hideSort = state.trashView || searchMode;
   $("#trashBtn").textContent = state.trashView ? t("back") : t("trash");
   $("#emptyTrash").hidden = !state.trashView;
+  $("#newFile").hidden = hideSort;
   $("#sort").hidden = hideSort;
   $("#view").hidden = hideSort;
   $("#view").textContent = state.view === "grid" ? t("listView") : t("gridView");
@@ -733,6 +976,8 @@ function updateControls() {
     `<option value="${v}"${v === state.sort ? " selected" : ""}>${esc(label)}</option>`).join("");
   $("#sort").value = state.sort;
   $("#thDate").textContent = state.trashView ? t("deleted") : t("colModified");
+  updateQuick();
+  if (hideSort) $("#quick").hidden = true;
   updateBulk();
 }
 
@@ -747,6 +992,7 @@ function redraw() {
   if (!$("#editor").hidden) {
     $("#save").textContent = t("save");
     $("#preview").textContent = $("#edPrev").hidden ? t("preview") : t("closePreview");
+    if (!$("#mdTools").hidden) updateWordCount();
     return;
   }
   updateControls();
@@ -828,7 +1074,16 @@ $("#theme").onclick = () => {
 
 $("#home").onclick = (ev) => { ev.preventDefault(); load("", true); };
 $("#mkdir").onclick = makeFolder;
+$("#newFile").onclick = makeFile;
 $("#pick").onclick = () => $("#file").click();
+$("#quick").onchange = (ev) => {
+  const path = ev.target.value;
+  ev.target.value = "";
+  const item = state.quickItems.find((x) => x.path === path);
+  if (!item) return;
+  if (item.dir) load(path, true);
+  else openFile(path, item.cat);
+};
 $("#file").onchange = (ev) => {
   uploadItems([...ev.target.files].map((file) => ({ file, dir: "" })));
   ev.target.value = "";
@@ -914,7 +1169,27 @@ $("#back").onclick = () => {
 };
 $("#save").onclick = saveEditor;
 $("#preview").onclick = togglePreview;
-$("#edText").addEventListener("input", saveDraft);
+$("#mdTools").onmousedown = (ev) => {
+  if (ev.target.closest("[data-md]")) ev.preventDefault();
+};
+$("#mdTools").onclick = (ev) => {
+  const btn = ev.target.closest("[data-md]");
+  if (btn) applyMd(btn.dataset.md);
+};
+$("#edText").addEventListener("input", () => {
+  saveDraft();
+  updateWordCount();
+});
+$("#lbClose").onclick = closeLightbox;
+$("#lbPrev").onclick = () => stepLightbox(-1);
+$("#lbNext").onclick = () => stepLightbox(1);
+$("#lightbox").onclick = (ev) => {
+  if (ev.target.id === "lightbox") closeLightbox();
+};
+$("#infoClose").onclick = () => $("#infoDlg").close();
+$("#infoDlg").addEventListener("click", (ev) => {
+  if (ev.target === $("#infoDlg")) $("#infoDlg").close();
+});
 $("#q").oninput = (ev) => {
   const q = ev.target.value.trim();
   clearTimeout(searchTimer);
@@ -935,6 +1210,13 @@ for (const id of ["#rows", "#grid", "#crumbs"]) {
 }
 
 document.addEventListener("keydown", (ev) => {
+  if (!$("#lightbox").hidden) {
+    if (ev.key === "Escape") { ev.preventDefault(); closeLightbox(); }
+    else if (ev.key === "ArrowLeft") { ev.preventDefault(); stepLightbox(-1); }
+    else if (ev.key === "ArrowRight") { ev.preventDefault(); stepLightbox(1); }
+    return;
+  }
+  if ($("#infoDlg").open) return;
   const el = document.activeElement;
   const tag = el && el.tagName;
   const typing = tag === "INPUT" || tag === "TEXTAREA" || (el && el.isContentEditable);
@@ -991,6 +1273,16 @@ document.addEventListener("drop", (ev) => {
 });
 document.addEventListener("dragend", () => {
   document.querySelectorAll(".drag-over").forEach((el) => el.classList.remove("drag-over"));
+});
+document.addEventListener("paste", (ev) => {
+  const el = document.activeElement;
+  const tag = el && el.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || (el && el.isContentEditable)) return;
+  const files = ev.clipboardData && ev.clipboardData.files;
+  if (files && files.length) {
+    ev.preventDefault();
+    uploadItems([...files].map((file) => ({ file, dir: "" })));
+  }
 });
 
 if ("serviceWorker" in navigator) {
