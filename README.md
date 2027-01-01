@@ -22,7 +22,8 @@ database, no auth. Put Cloudflare in front for access control.
   deep links and browser back/forward work.
 - Soft delete to a trash folder with restore, permanent delete and empty
   trash.
-- Download a folder or selected items as a streamed ZIP archive.
+- Download a folder or selected items as a ZIP archive (built to a temp file
+  with Content-Length so errors surface before the download starts).
 - Edit `.txt` and `.md` in the browser; markdown preview rendered server-side.
   Saves detect concurrent changes and unsaved drafts are kept locally.
 - Open `.html`, images, PDF, audio and video in a new tab. HTML runs in a CSP
@@ -173,6 +174,21 @@ Measured on Docker Desktop (Windows), idle after start:
 - RAM: **2.3 MiB**
 - CPU idle: 0%
 - Binary: ~8 MB (Windows), ~7 MB (Linux)
+
+## Security notes
+
+- State-changing requests (`POST`, `PUT`, `DELETE`, ...) are rejected when the
+  browser reports a cross-site `Origin` or `Sec-Fetch-Site`. Non-browser
+  clients that send neither header keep working. JSON endpoints require
+  `Content-Type: application/json`; uploads stay `multipart/form-data`.
+- All writes canonicalize the deepest existing ancestor (following symlinks
+  and Windows junctions) and refuse destinations outside `BUCKET_ROOT` or
+  through a link.
+- Internal `.fb-*` names are reserved case-insensitively, so `.FB-shares.json`
+  cannot alias the share registry on Windows or default macOS volumes.
+- Drop-box uploads never overwrite: a name clash is saved as `file (1).ext`.
+  A failed multipart request commits no files (parts are staged first).
+- Share tokens are redacted from request logs (`/s/[redacted]`).
 
 ## Tests
 
