@@ -31,6 +31,14 @@ func TestResolveRejectsEscape(t *testing.T) {
 	if _, err := st.resolve("a/b.txt"); err != nil {
 		t.Errorf("resolve valid path: %v", err)
 	}
+	for _, p := range []string{"a/", "a/b///", "/a/b/"} {
+		if _, err := st.resolve(p); err != nil {
+			t.Errorf("resolve(%q) = %v, want ok", p, err)
+		}
+	}
+	if _, err := st.resolve("a/../"); !errors.Is(err, ErrBadPath) {
+		t.Errorf("resolve(a/../) = %v, want ErrBadPath", err)
+	}
 }
 
 func TestMkdirListRenameDelete(t *testing.T) {
