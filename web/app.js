@@ -609,12 +609,35 @@ function setTheme(theme, persist) {
 
 // ---- browsing ------------------------------------------------------------
 
+// uiLang is part of the rendering signatures: rows carry translated labels and
+// tooltips that i18n.apply() cannot refresh, so a language change must count
+// as a listing change and repaint the rows.
+function uiLang() {
+  return (window.i18n && window.i18n.lang) || "";
+}
+
 function entriesSig(entries) {
-  return JSON.stringify(entries.map((e) => [e.path, e.dir, e.size, e.mod, e.cat || ""]));
+  return uiLang() + "|" + JSON.stringify(entries.map((e) => [e.path, e.dir, e.size, e.mod, e.cat || ""]));
 }
 
 function trashSig(items) {
-  return JSON.stringify(items.map((e) => [e.id, e.path, e.size, e.deleted]));
+  return uiLang() + "|" + JSON.stringify(items.map((e) => [e.id, e.path, e.size, e.deleted]));
+}
+
+// pruneSelection drops selected paths that are no longer in the listing, so a
+// stale selection (after a drag-move or an external delete) never reaches the
+// bulk toolbar, zip or delete.
+function pruneSelection(entries) {
+  if (!state.selected.size) return false;
+  const keep = new Set(entries.map((e) => e.path));
+  let changed = false;
+  for (const p of [...state.selected]) {
+    if (!keep.has(p)) {
+      state.selected.delete(p);
+      changed = true;
+    }
+  }
+  return changed;
 }
 
 function cacheFolder(path, entries) {
@@ -633,6 +656,7 @@ function cacheFolder(path, entries) {
 function applyEntries(entries) {
   const sig = entriesSig(entries);
   state.entries = entries;
+  if (!state.trashView && !state.search) pruneSelection(entries);
   if (!state.trashView && !state.search && sig === state.listSig) {
     applySelection();
     updateControls();
@@ -1826,6 +1850,8 @@ async function onMoveDrop(ev) {
   const inPlace = parent(to) === folder;
   const optimistic = !!entry && !state.trashView && !state.search && state.path === folder &&
     !(inPlace && destinationTaken(folder, to));
+  const wasSelected = state.selected.has(from);
+  let selMoved = false;
   let removed = null;
   let renamed = null;
   let ok = false;
@@ -1833,6 +1859,13 @@ async function onMoveDrop(ev) {
     mutBegin();
     try {
       if (optimistic) {
+        // The dragged row leaves its old path (or takes a new one in place):
+        // move the selection with it, or drop it when it left the folder.
+        if (wasSelected) {
+          state.selected.delete(from);
+          if (inPlace) state.selected.add(to);
+          selMoved = true;
+        }
         if (inPlace) {
           renamed = { ...entry, name: baseName(to), path: to };
           // Identity match: never touch another entry that happens to share the
@@ -1848,9 +1881,20 @@ async function onMoveDrop(ev) {
         body: JSON.stringify({ from, to }),
       });
       ok = true;
+      if (wasSelected && !selMoved) {
+        state.selected.delete(from);
+        if (inPlace) state.selected.add(to);
+        selMoved = true;
+        if (stillInFolder(folder)) applySelection();
+      }
       if (!inPlace) invalidateFolder(parent(to));
       if (!optimistic) invalidateFolder(folder);
     } catch (e) {
+      if (selMoved) {
+        if (inPlace) state.selected.delete(to);
+        state.selected.add(from);
+        selMoved = false;
+      }
       if (renamed) {
         const view = folderView(folder);
         if (view) {
@@ -1860,6 +1904,7 @@ async function onMoveDrop(ev) {
       } else if (removed) {
         putBackInFolder(folder, removed);
       }
+      if (stillInFolder(folder)) applySelection();
       flashErr(e);
     } finally {
       mutEnd();
@@ -2243,9 +2288,12 @@ async function refreshCurrent() {
     const entries = await api("/api/list?path=" + encodeURIComponent(pathAtStart));
     if (seqAtStart !== state.loadSeq || mutAtStart !== state.mutSeq) return;
     if (state.path !== pathAtStart || state.editing || state.search || state.trashView) return;
-    if (entriesSig(entries) === entriesSig(state.entries)) return;
-    const keep = new Set(entries.map((e) => e.path));
-    state.selected = new Set([...state.selected].filter((p) => keep.has(p)));
+    // Prune a stale selection even when the listing itself is unchanged.
+    if (entriesSig(entries) === entriesSig(state.entries)) {
+      if (pruneSelection(entries)) updateControls();
+      return;
+    }
+    pruneSelection(entries);
     cacheFolder(pathAtStart, entries);
     renderRows(entries);
     updateControls();
