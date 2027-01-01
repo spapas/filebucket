@@ -97,6 +97,9 @@ type Store struct {
 	maxUpload int64
 	trashDays int64
 	locks     pathLocks
+	// stages tracks where every active upload batch's staging directory
+	// currently lives, so cleanup never has to search the tree.
+	stages stageRegistry
 }
 
 // pathLocks serializes conflict-sensitive operations on the same path
@@ -465,14 +468,22 @@ func (s *Store) moveToTrash(rel, full string) error {
 		os.RemoveAll(idDir)
 		return err
 	}
-	if err := moveEntry(full, filepath.Join(idDir, trashDataName)); err != nil {
+	dest := filepath.Join(idDir, trashDataName)
+	if err := moveEntry(full, dest); err != nil {
 		// If the copy into the trash succeeded but the source could not be
-		// fully removed, the trash copy may be the only complete one: keep it.
-		if !errors.Is(err, errSourceCleanup) {
+		// fully removed, the trash copy may be the only complete one: keep it,
+		// and track staging directories in both places (the source copy stayed
+		// too and is still this batch's to clean up).
+		if errors.Is(err, errSourceCleanup) {
+			s.stages.rebase(full, dest, true)
+		} else {
 			os.RemoveAll(idDir)
 		}
 		return err
 	}
+	// Staging directories inside the deleted directory moved into the trash
+	// item with it.
+	s.stages.rebase(full, dest, false)
 	return nil
 }
 
@@ -620,7 +631,9 @@ func (s *Store) purgeExpiredTrash(now time.Time) error {
 			}
 		}
 		if deleted < cutoff {
-			os.RemoveAll(idDir)
+			if err := os.RemoveAll(idDir); err == nil {
+				s.stages.removeUnder(idDir)
+			}
 		}
 	}
 	return nil
@@ -722,12 +735,20 @@ func (s *Store) Restore(id string) error {
 	if err != nil {
 		return err
 	}
-	if err := moveEntry(filepath.Join(idDir, trashDataName), target); err != nil {
+	src := filepath.Join(idDir, trashDataName)
+	if err := moveEntry(src, target); err != nil {
 		if os.IsNotExist(err) {
 			return ErrNotFound
 		}
+		if errors.Is(err, errSourceCleanup) {
+			// The restored copy is in place and the trash copy may still be
+			// there: staging directories are tracked in both.
+			s.stages.rebase(src, target, true)
+		}
 		return err
 	}
+	// Staging directories inside the restored directory left the trash with it.
+	s.stages.rebase(src, target, false)
 	return os.RemoveAll(idDir)
 }
 
@@ -739,7 +760,12 @@ func (s *Store) Purge(id string) error {
 	if _, err := os.Stat(idDir); errors.Is(err, os.ErrNotExist) {
 		return ErrNotFound
 	}
-	return os.RemoveAll(idDir)
+	if err := os.RemoveAll(idDir); err != nil {
+		return err
+	}
+	// Whatever staging lived in the purged item is gone with it.
+	s.stages.removeUnder(idDir)
+	return nil
 }
 
 func (s *Store) EmptyTrash() error {
@@ -747,7 +773,11 @@ func (s *Store) EmptyTrash() error {
 	if _, err := os.Stat(trash); errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
-	return os.RemoveAll(trash)
+	if err := os.RemoveAll(trash); err != nil {
+		return err
+	}
+	s.stages.removeUnder(trash)
+	return nil
 }
 
 func (s *Store) Rename(from, to string) error {
@@ -777,7 +807,17 @@ func (s *Store) Rename(from, to string) error {
 	} else if !os.IsNotExist(err) {
 		return err
 	}
-	return moveEntry(src, dst)
+	err = moveEntry(src, dst)
+	switch {
+	case err == nil:
+		// Staging directories inside the renamed directory moved with it.
+		s.stages.rebase(src, dst, false)
+	case errors.Is(err, errSourceCleanup):
+		// The cross-device copy is in place but the source may remain: both
+		// locations belong to the batch until cleanup runs.
+		s.stages.rebase(src, dst, true)
+	}
+	return err
 }
 
 func etagFor(info os.FileInfo) string {
@@ -1041,33 +1081,99 @@ func (s *Store) canonicalDir(relDir string) (string, error) {
 	return dir, nil
 }
 
-// UploadBatch stages multipart files in a hidden temp directory inside the
-// root and only moves them into place once the whole request was parsed, so a
-// failed or oversized request cannot leave partially saved files behind.
+// UploadBatch stages multipart files in a hidden temp directory beside the
+// destination and only moves them into place once the whole request was
+// parsed, so a failed or oversized request cannot leave partially saved files
+// behind.
 type UploadBatch struct {
 	s         *Store
 	relDir    string
 	dir       string
 	noReplace bool
+	// stage is the staging directory's preferred path, stageOrig the path
+	// where it was created and stageName its unique hidden base name. The
+	// Store's stage registry holds every path the staging directory currently
+	// lives at (it moves with its directory on Rename and Delete/Restore), so
+	// cleanup never searches the tree and Commit refuses to commit when the
+	// registry shows the directory is no longer only at stageOrig.
 	stage     string
+	stageOrig string
+	stageName string
 	entries   []stagedUpload
 }
 
 type stagedUpload struct {
-	tmp  string
+	part string
 	name string
 }
 
+// NewUploadBatch validates relDir and opens the batch's staging directory in
+// the destination directory itself, or in its nearest existing ancestor while
+// the destination does not exist yet. Staging therefore sits on the
+// destination's filesystem and never needs the bucket root to be writable: a
+// read-only root with a writable mounted or nested destination still accepts
+// uploads. The staging directory is a hidden .fb-tmp-stage-* entry in a served
+// directory, which listings, search, shares and zip archives filter out; Commit
+// and Abort remove it.
 func (s *Store) NewUploadBatch(relDir string, noReplace bool) (*UploadBatch, error) {
 	dir, err := s.canonicalDir(relDir)
 	if err != nil {
 		return nil, err
 	}
-	stage, err := os.MkdirTemp(s.root, tmpPrefix+"stage-*")
+	base, err := s.stageBase(dir)
 	if err != nil {
 		return nil, err
 	}
-	return &UploadBatch{s: s, relDir: relDir, dir: dir, noReplace: noReplace, stage: stage}, nil
+	stage, err := mkdirStageTemp(base, tmpPrefix+"stage-*")
+	if err != nil {
+		return nil, err
+	}
+	// The staging directory must be a fresh, hidden direct child of the
+	// validated base directory; anything else is not ours to use.
+	name := filepath.Base(stage)
+	if filepath.Dir(filepath.Clean(stage)) != base || !hasHiddenName(name) {
+		os.RemoveAll(stage)
+		return nil, ErrBadPath
+	}
+	b := &UploadBatch{s: s, relDir: relDir, dir: dir, noReplace: noReplace, stage: stage, stageOrig: stage, stageName: name}
+	s.stages.register(b, stage)
+	return b, nil
+}
+
+// stageBase returns the existing directory an upload batch stages in: dir
+// itself when it exists, otherwise its nearest existing ancestor. The result
+// is canonical (no symlink or junction left) and validated to stay inside the
+// root and out of the hidden internals, so staging never follows a link out of
+// the root. The nearest existing ancestor must be writable anyway: Commit
+// creates the destination directory below it.
+func (s *Store) stageBase(dir string) (string, error) {
+	for {
+		if err := s.canonicalWithinRoot(dir); err != nil {
+			return "", err
+		}
+		info, err := os.Stat(dir)
+		if err == nil {
+			if !info.IsDir() {
+				return "", ErrBadPath
+			}
+			real, err := realPath(dir)
+			if err != nil {
+				return "", err
+			}
+			if err := s.canonicalWithinRoot(real); err != nil {
+				return "", err
+			}
+			return real, nil
+		}
+		if !os.IsNotExist(err) {
+			return "", err
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", ErrBadPath
+		}
+		dir = parent
+	}
 }
 
 // Add streams one part to the staging directory. Nothing is committed yet.
@@ -1076,10 +1182,14 @@ func (b *UploadBatch) Add(filename string, r io.Reader) error {
 	if name == "" {
 		return ErrBadPath
 	}
-	if b.stage == "" {
+	if b.stage == "" || b.stageName == "" {
 		return ErrBadPath
 	}
-	tmp, err := os.CreateTemp(b.stage, "part-*")
+	cur := b.currentStage()
+	if cur == "" {
+		return ErrNotFound
+	}
+	tmp, err := os.CreateTemp(cur, "part-*")
 	if err != nil {
 		return err
 	}
@@ -1098,27 +1208,183 @@ func (b *UploadBatch) Add(filename string, r io.Reader) error {
 		os.Remove(tmpName)
 		return err
 	}
-	b.entries = append(b.entries, stagedUpload{tmp: tmpName, name: name})
+	b.entries = append(b.entries, stagedUpload{part: filepath.Base(tmpName), name: name})
 	return nil
+}
+
+// currentStage resolves the staging directory's present location, which may
+// differ from where it was created if the destination directory (or one of its
+// ancestors) was renamed through Store.Rename while the upload was in
+// progress. It returns "" when none of the paths registered for the batch is
+// a valid staging directory. Only registered paths are checked; nothing is
+// searched, so cost does not depend on the size or depth of the bucket.
+func (b *UploadBatch) currentStage() string {
+	if b.stageName == "" {
+		return ""
+	}
+	for _, p := range b.s.stages.pathsOf(b) {
+		if b.s.validStagePath(p, b.stageName) {
+			b.stage = p
+			return p
+		}
+	}
+	return ""
+}
+
+// onlyAtOrig reports whether the batch's staging directory is registered at
+// exactly its original location, i.e. its destination directory has not been
+// renamed, deleted or restored since it was created.
+func (b *UploadBatch) onlyAtOrig() bool {
+	paths := b.s.stages.pathsOf(b)
+	return len(paths) == 1 && paths[0] == b.stageOrig
 }
 
 // Abort discards all staged files. Safe to call more than once.
 func (b *UploadBatch) Abort() {
-	if b.stage != "" {
-		os.RemoveAll(b.stage)
+	if b.stageName != "" {
+		b.s.removeStage(b)
 		b.stage = ""
+		b.stageName = ""
+		b.stageOrig = ""
 	}
+}
+
+// stageParentAllowed reports whether realParent is an acceptable place for a
+// batch's staging directory: an ordinary directory inside the root with no
+// hidden components, or a directory inside the data tree of a trash item
+// (.fb-trash/<id>/data[/...]). Staging legitimately ends up in trash when the
+// destination directory (or an ancestor) is deleted while an upload is in
+// progress, because the staging directory moves with it. Trash internals are
+// validated structurally instead: the trash directory, the item directory
+// and the item's data directory must all be real directories, not symbolic
+// links or junctions, the item ID must be a plain trash ID, and the rest of
+// the path must not contain hidden internal components.
+func (s *Store) stageParentAllowed(realParent string) bool {
+	if realParent == "" || !within(s.root, realParent) {
+		return false
+	}
+	if err := s.canonicalWithinRoot(realParent); err == nil {
+		return true
+	}
+	trash := filepath.Join(s.root, trashDirName)
+	rel, err := filepath.Rel(trash, realParent)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	segs := strings.Split(filepath.ToSlash(rel), "/")
+	if len(segs) < 2 || !validTrashID(segs[0]) || segs[1] != trashDataName {
+		return false
+	}
+	for _, seg := range segs[2:] {
+		if seg == "" || seg == "." || seg == ".." || hasHiddenName(seg) {
+			return false
+		}
+	}
+	idDir := filepath.Join(trash, segs[0])
+	dataDir := filepath.Join(idDir, trashDataName)
+	for _, p := range []string{trash, idDir, dataDir} {
+		if _, isLink, err := pathLink(p); err != nil || isLink {
+			return false
+		}
+		real, err := realPath(p)
+		if err != nil || real != p {
+			return false
+		}
+		info, err := os.Lstat(p)
+		if err != nil || !info.IsDir() {
+			return false
+		}
+	}
+	return true
+}
+
+// validStagePath reports whether target is a real, non-link hidden directory
+// with the exact staging name that sits directly inside a real parent in an
+// allowed location (inside the root without hidden components, or inside a
+// validated trash item's data tree). Registered staging paths are validated
+// with this before anything is written into or removed from them, so a path
+// tampered with in the meantime (a link or junction swapped in, a hidden
+// component inserted) is refused.
+func (s *Store) validStagePath(target, name string) bool {
+	if target == "" || name == "" || !hasHiddenName(name) || filepath.Base(target) != name {
+		return false
+	}
+	parent := filepath.Dir(target)
+	if real, err := realPath(parent); err != nil || real != parent {
+		return false
+	}
+	if !s.stageParentAllowed(parent) {
+		return false
+	}
+	if _, isLink, err := pathLink(target); err != nil || isLink {
+		return false
+	}
+	info, err := os.Lstat(target)
+	if err != nil || !info.IsDir() {
+		return false
+	}
+	real, err := realPath(target)
+	return err == nil && real == target
+}
+
+// removeStage deletes every registered path of a batch's hidden staging
+// directory and drops the batch's registrations. A cross-device move whose
+// source cleanup failed keeps both copies (see moveEntry), so a batch can have
+// more than one registered path; all of them are removed. The paths come from
+// the registry, not from a tree search, so cleanup cost does not depend on the
+// size or depth of the bucket. Each path is validated before removal, so
+// cleanup never follows a symlink or junction out of the root and never
+// deletes anything that is not this batch's staging directory.
+func (s *Store) removeStage(b *UploadBatch) {
+	name := b.stageName
+	if name == "" {
+		return
+	}
+	// Snapshot the registered paths, remove each validated copy, then drop
+	// the batch's registrations. If a concurrent Rename or trash move rebased
+	// a copy while we were removing (registry update only, no tree search),
+	// another snapshot sees the new path and removes it too.
+	done := make(map[string]bool)
+	for pass := 0; pass < 4; pass++ {
+		progress := false
+		for _, target := range s.stages.pathsOf(b) {
+			if done[target] {
+				continue
+			}
+			done[target] = true
+			progress = true
+			if s.validStagePath(target, name) {
+				os.RemoveAll(target)
+			}
+		}
+		if !progress {
+			break
+		}
+	}
+	s.stages.remove(b)
 }
 
 // Commit moves every staged file into the destination directory and returns
 // its root-relative path. Drop batches never replace existing files.
 func (b *UploadBatch) Commit() ([]string, error) {
-	if b.stage == "" {
+	if b.stage == "" || b.stageName == "" {
 		return nil, ErrBadPath
 	}
 	defer b.Abort()
 	if len(b.entries) == 0 {
 		return []string{}, nil
+	}
+	// Staging moves with its directory when the destination (or an ancestor
+	// of it) is renamed mid-upload. Committing into the old logical path
+	// would silently recreate the renamed directory, so the request fails
+	// cleanly instead; Abort still removes the staging directory wherever it
+	// went.
+	cur := b.currentStage()
+	if cur == "" {
+		return nil, ErrNotFound
+	}
+	if cur != b.stageOrig || !b.onlyAtOrig() {
+		return nil, ErrConflict
 	}
 	if err := os.MkdirAll(b.dir, dirPerm); err != nil {
 		return nil, err
@@ -1135,12 +1401,20 @@ func (b *UploadBatch) Commit() ([]string, error) {
 	}
 	saved := make([]string, 0, len(b.entries))
 	for _, ent := range b.entries {
+		cur := b.currentStage()
+		if cur == "" {
+			return saved, ErrNotFound
+		}
+		if cur != b.stageOrig || !b.onlyAtOrig() {
+			return saved, ErrConflict
+		}
+		tmp := filepath.Join(cur, ent.part)
 		var dest string
 		var err error
 		if b.noReplace {
-			dest, err = b.commitUnique(ent.tmp, ent.name)
+			dest, err = b.commitUnique(tmp, ent.name)
 		} else {
-			dest, err = b.commitReplace(ent.tmp, ent.name)
+			dest, err = b.commitReplace(tmp, ent.name)
 		}
 		if err != nil {
 			return saved, err
@@ -1154,11 +1428,13 @@ func (b *UploadBatch) Commit() ([]string, error) {
 	return saved, nil
 }
 
-// renameFile and linkFile are variables so tests can simulate a destination
-// directory that lives on a different filesystem.
+// renameFile, linkFile and mkdirStageTemp are variables so tests can simulate
+// a destination directory that lives on a different filesystem and a bucket
+// root that cannot be written.
 var (
-	renameFile = os.Rename
-	linkFile   = os.Link
+	renameFile     = os.Rename
+	linkFile       = os.Link
+	mkdirStageTemp = os.MkdirTemp
 )
 
 func (b *UploadBatch) commitReplace(tmp, name string) (string, error) {
@@ -1175,8 +1451,8 @@ func (b *UploadBatch) commitReplace(tmp, name string) (string, error) {
 		return "", err
 	}
 	if err := renameFile(tmp, dest); err != nil {
-		// Staging lives under the root, which may be a different filesystem
-		// than a mounted destination directory (EXDEV). Copy into a hidden
+		// Staging normally sits on the destination's filesystem, but a mount
+		// boundary can still lie between them (EXDEV). Copy into a hidden
 		// temp file beside the destination first, then rename locally.
 		local, cerr := copyBeside(tmp, filepath.Dir(dest))
 		if cerr != nil {
