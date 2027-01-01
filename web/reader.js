@@ -288,7 +288,13 @@ function renderToc(items) {
 
 async function openBook(buf) {
   book = window.ePub(buf);
-  await book.ready;
+  // epub.js emits openFailed when the container or package document cannot
+  // be read, and leaves book.ready pending forever in that case. Race it so a
+  // broken book reaches the error state instead of staying on "Loading".
+  const failed = new Promise((_, reject) => {
+    book.on("openFailed", () => reject(bookError("invalid")));
+  });
+  await Promise.race([book.ready, failed]);
 
   let title = baseName(bookPath);
   try {
@@ -313,6 +319,11 @@ async function openBook(buf) {
   rendition.themes.select(theme);
   rendition.themes.fontSize(fontPct + "%");
   rendition.on("relocated", onRelocated);
+  // Key events inside the chapter iframe never reach the parent document; the
+  // rendition re-emits them, so pagination keys keep working once the reader
+  // clicks or selects text in the book. epub.js listens inside the iframe
+  // passively, so preventDefault is skipped for these forwarded events.
+  rendition.on("keydown", (ev) => onKey(ev, true));
 
   // Wait for the first page before hiding the loading state. A stale CFI from
   // localStorage falls back to the start of the book.
@@ -342,7 +353,7 @@ async function openBook(buf) {
 
 // ---- wiring ---------------------------------------------------------------
 
-function onKey(ev) {
+function onKey(ev, forwarded) {
   if (ev.altKey || ev.ctrlKey || ev.metaKey) {
     return;
   }
@@ -351,10 +362,10 @@ function onKey(ev) {
     return;
   }
   if (ev.key === "ArrowLeft") {
-    ev.preventDefault();
+    if (!forwarded) ev.preventDefault();
     if (rendition) rendition.prev();
   } else if (ev.key === "ArrowRight") {
-    ev.preventDefault();
+    if (!forwarded) ev.preventDefault();
     if (rendition) rendition.next();
   } else if (ev.key === "Escape") {
     $("#toc").hidden = true;
