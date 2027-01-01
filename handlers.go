@@ -224,7 +224,7 @@ func fail(w http.ResponseWriter, err error) {
 	status := http.StatusInternalServerError
 	msg := "internal error"
 	switch {
-	case errors.Is(err, ErrBadPath), errors.Is(err, ErrBadType):
+	case errors.Is(err, ErrBadPath), errors.Is(err, ErrBadType), errors.Is(err, ErrBadMultipart):
 		status, msg = http.StatusBadRequest, err.Error()
 	case errors.Is(err, ErrNotFound):
 		status, msg = http.StatusNotFound, err.Error()
@@ -547,7 +547,8 @@ func (a *api) upload(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, a.store.MaxUpload())
 	mr, err := r.MultipartReader()
 	if err != nil {
-		fail(w, ErrBadPath)
+		logMultipartFail(r, err)
+		fail(w, ErrBadMultipart)
 		return
 	}
 	saved := []string{}
@@ -568,6 +569,7 @@ func (a *api) upload(w http.ResponseWriter, r *http.Request) {
 		p, err := a.store.Upload(dir, name, part)
 		part.Close()
 		if err != nil {
+			log.Printf("upload: dir=%q filename=%q: %v", dir, name, err)
 			fail(w, err)
 			return
 		}
@@ -577,11 +579,21 @@ func (a *api) upload(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{"saved": saved})
 }
 
+// logMultipartFail records why a multipart request was rejected. A proxy in
+// front (Cloudflare Access, a tunnel, an ingress) can rewrite or drop the
+// Content-Type, and the client only sees a bare 400, so the cause must land
+// in the server log.
+func logMultipartFail(r *http.Request, err error) {
+	log.Printf("multipart: %v (content-type=%q content-length=%d transfer-encoding=%v)",
+		err, r.Header.Get("Content-Type"), r.ContentLength, r.TransferEncoding)
+}
+
 func (a *api) shareTarget(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, a.store.MaxUpload())
 	mr, err := r.MultipartReader()
 	if err != nil {
-		fail(w, ErrBadPath)
+		logMultipartFail(r, err)
+		fail(w, ErrBadMultipart)
 		return
 	}
 	for {
@@ -601,6 +613,7 @@ func (a *api) shareTarget(w http.ResponseWriter, r *http.Request) {
 		p, err := a.store.Upload("Shared", name, part)
 		part.Close()
 		if err != nil {
+			log.Printf("share target upload: filename=%q: %v", name, err)
 			fail(w, err)
 			return
 		}

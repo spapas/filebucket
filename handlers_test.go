@@ -345,6 +345,43 @@ func TestUploadTooLargeReturns413(t *testing.T) {
 	}
 }
 
+func TestUploadRejectsNonMultipartWithClear400(t *testing.T) {
+	_, h := newTestServer(t)
+	for _, ct := range []string{"", "application/octet-stream", "multipart/form-data"} {
+		req := httptest.NewRequest("POST", "/api/upload?path=", strings.NewReader("not multipart"))
+		if ct != "" {
+			req.Header.Set("Content-Type", ct)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("content-type %q: status = %d, want 400", ct, rec.Code)
+		}
+		if got := strings.TrimSpace(rec.Body.String()); got != ErrBadMultipart.Error() {
+			t.Fatalf("content-type %q: body = %q, want %q", ct, got, ErrBadMultipart.Error())
+		}
+	}
+}
+
+func TestUploadRejectedPathLogsReason(t *testing.T) {
+	_, h := newTestServer(t)
+	body := &bytes.Buffer{}
+	mw := multipart.NewWriter(body)
+	fw, _ := mw.CreateFormFile("file", "a.txt")
+	fw.Write([]byte("x"))
+	mw.Close()
+	req := httptest.NewRequest("POST", "/api/upload?path=..%2Fescape", body)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", rec.Code)
+	}
+	if got := strings.TrimSpace(rec.Body.String()); got != ErrBadPath.Error() {
+		t.Fatalf("body = %q, want %q", got, ErrBadPath.Error())
+	}
+}
+
 func TestOversizedJSONReturns413(t *testing.T) {
 	_, h := newTestServer(t)
 	big := strings.Repeat("x", maxJSONBytes+1)
