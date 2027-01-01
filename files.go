@@ -428,6 +428,12 @@ func (s *Store) Delete(rel string) error {
 	if rel == "" {
 		return ErrBadPath
 	}
+	key, err := s.resolve(rel)
+	if err != nil {
+		return err
+	}
+	unlock := s.locks.lock(key)
+	defer unlock()
 	full, err := s.ResolveExisting(rel)
 	if err != nil {
 		return err
@@ -459,8 +465,12 @@ func (s *Store) moveToTrash(rel, full string) error {
 		os.RemoveAll(idDir)
 		return err
 	}
-	if err := os.Rename(full, filepath.Join(idDir, trashDataName)); err != nil {
-		os.RemoveAll(idDir)
+	if err := moveEntry(full, filepath.Join(idDir, trashDataName)); err != nil {
+		// If the copy into the trash succeeded but the source could not be
+		// fully removed, the trash copy may be the only complete one: keep it.
+		if !errors.Is(err, errSourceCleanup) {
+			os.RemoveAll(idDir)
+		}
 		return err
 	}
 	return nil
@@ -712,7 +722,7 @@ func (s *Store) Restore(id string) error {
 	if err != nil {
 		return err
 	}
-	if err := os.Rename(filepath.Join(idDir, trashDataName), target); err != nil {
+	if err := moveEntry(filepath.Join(idDir, trashDataName), target); err != nil {
 		if os.IsNotExist(err) {
 			return ErrNotFound
 		}
@@ -767,7 +777,7 @@ func (s *Store) Rename(from, to string) error {
 	} else if !os.IsNotExist(err) {
 		return err
 	}
-	return os.Rename(src, dst)
+	return moveEntry(src, dst)
 }
 
 func etagFor(info os.FileInfo) string {
