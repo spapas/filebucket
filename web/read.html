@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#2563eb">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<title>filebucket</title>
+<link rel="stylesheet" href="/reader.css">
+</head>
+<body>
+<header class="bar">
+  <a id="back" class="back" href="/" data-i18n="back">← Back</a>
+  <strong id="bookTitle" class="title">filebucket</strong>
+  <span class="spacer"></span>
+  <button id="tocBtn" type="button" data-i18n="readerContents" data-i18n-title="readerContents" hidden>Contents</button>
+  <button id="fontDown" type="button" data-i18n-title="readerFontDown" aria-label="Smaller text">A−</button>
+  <button id="fontUp" type="button" data-i18n-title="readerFontUp" aria-label="Larger text">A+</button>
+  <button id="themeBtn" type="button" data-i18n-title="readerTheme" aria-label="Toggle theme">☾</button>
+</header>
+<main id="stage">
+  <aside id="toc" hidden>
+    <nav id="tocList" aria-label="Contents"></nav>
+  </aside>
+  <div id="viewer"></div>
+  <div id="status" class="status" role="status" aria-live="polite">
+    <div id="statusText" class="status-text" data-i18n="readerLoading">Loading book…</div>
+  </div>
+</main>
+<footer class="bar nav">
+  <button id="prevBtn" type="button" data-i18n-title="readerPrev" aria-label="Previous page">‹</button>
+  <span id="progress" class="progress"></span>
+  <button id="nextBtn" type="button" data-i18n-title="readerNext" aria-label="Next page">›</button>
+</footer>
+<script src="/i18n.js"></script>
+<script src="/vendor/jszip.min.js"></script>
+<script src="/vendor/epub.min.js"></script>
+<script src="/reader.js"></script>
+</body>
+</html>
