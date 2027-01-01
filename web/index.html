@@ -10,6 +10,7 @@
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
+<div id="progress" class="progress" hidden aria-hidden="true"><span class="progress-bar"></span></div>
 <header>
   <a class="brand" href="/" id="home"><img src="/icon.svg" alt="" width="26" height="26">filebucket</a>
   <input id="q" type="search" list="searchHistory" placeholder="Search files…" autocomplete="off" data-i18n-placeholder="searchPlaceholder">
@@ -43,6 +44,10 @@
     <button type="button" id="scopeBtn" data-i18n="thisFolder">This folder</button>
   </div>
   <div id="flash" hidden></div>
+  <div id="loading" class="loading" hidden role="status" aria-live="polite">
+    <span class="spinner" aria-hidden="true"></span>
+    <span id="loadingText" data-i18n="loading">Loading…</span>
+  </div>
   <div id="bulk" hidden>
     <span id="selCount"></span>
     <button id="zipSel">ZIP</button>

@@ -473,8 +473,83 @@ button.danger:hover { background: var(--danger); border-color: var(--danger); fi
 #edText:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--focus-ring), var(--shadow); }
 #edPrev { background: #fff; }
 #edPrev[hidden], #edText[hidden] { display: none; }
+/* Loading feedback: slim top progress bar, inline status, busy controls. */
+#progress {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 30;
+  height: 3px;
+  overflow: hidden;
+  pointer-events: none;
+}
+.progress-bar {
+  display: block;
+  width: 38%;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, transparent, var(--accent) 45%, var(--accent) 55%, transparent);
+  animation: fb-progress 1.1s linear infinite;
+}
+@keyframes fb-progress {
+  from { transform: translateX(-110%); }
+  to { transform: translateX(280%); }
+}
+.loading {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 10px;
+  padding: 5px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 13px;
+}
+.spinner {
+  flex: none;
+  width: 13px;
+  height: 13px;
+  border: 2px solid var(--line-hover);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: fb-spin .7s linear infinite;
+}
+@keyframes fb-spin {
+  to { transform: rotate(360deg); }
+}
+#browse.is-loading #list,
+#browse.is-loading #grid,
+#browse.is-loading #empty {
+  opacity: .55;
+  transition: opacity .15s;
+}
+#browse.is-blocked #list,
+#browse.is-blocked #grid,
+#browse.is-blocked #empty {
+  pointer-events: none;
+}
+button.is-busy { cursor: progress; }
+button.is-busy:disabled { opacity: .7; cursor: progress; }
+button.is-busy::after {
+  content: "";
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  margin-left: 6px;
+  vertical-align: -1px;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: fb-spin .7s linear infinite;
+  opacity: .8;
+}
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition: none !important; animation: none !important; }
+  /* Keep the loading cue visible without motion. */
+  .progress-bar { width: 100%; background: var(--accent); opacity: .55; }
 }
 /* Mobile: rows become cards, actions sit below the name, 36px targets. */
 @media (max-width: 700px) {

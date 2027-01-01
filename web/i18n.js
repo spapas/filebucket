@@ -78,6 +78,7 @@ const i18n = (() => {
       readerErrInvalid: "This file is not a readable EPUB.",
       readerErrDrm: "This book is encrypted or DRM-protected and cannot be opened.",
       readerErrOpen: "Could not open the book.",
+      loading: "Loading…",
       ok: "OK", cancel: "Cancel",
     },
     el: {
@@ -140,6 +141,7 @@ const i18n = (() => {
       readerErrInvalid: "Το αρχείο δεν είναι αναγνώσιμο EPUB.",
       readerErrDrm: "Το βιβλίο είναι κρυπτογραφημένο ή προστατευμένο με DRM και δεν μπορεί να ανοίξει.",
       readerErrOpen: "Δεν ήταν δυνατό το άνοιγμα του βιβλίου.",
+      loading: "Φόρτωση…",
       ok: "Εντάξει", cancel: "Άκυρο",
     },
     de: {
@@ -195,6 +197,7 @@ const i18n = (() => {
       shares: "Aktive Freigaben", revoke: "Widerrufen", shareEmpty: "Keine aktiven Freigaben.",
       history: "Verlauf", historyEmpty: "Keine gespeicherten Versionen.", restoreConfirm: "Diese Version wiederherstellen?",
       extract: "Entpacken", move: "Verschieben", movePrompt: "Zielordner:", thisFolder: "Dieser Ordner", photoUpload: "Foto",
+      loading: "Laden…",
       ok: "OK", cancel: "Abbrechen",
     },
     fr: {
@@ -250,6 +253,7 @@ const i18n = (() => {
       shares: "Partages actifs", revoke: "Révoquer", shareEmpty: "Aucun partage actif.",
       history: "Historique", historyEmpty: "Aucune version enregistrée.", restoreConfirm: "Restaurer cette version ?",
       extract: "Extraire", move: "Déplacer", movePrompt: "Dossier de destination :", thisFolder: "Ce dossier", photoUpload: "Photo",
+      loading: "Chargement…",
       ok: "OK", cancel: "Annuler",
     },
     es: {
@@ -305,6 +309,7 @@ const i18n = (() => {
       shares: "Compartidos activos", revoke: "Revocar", shareEmpty: "No hay compartidos activos.",
       history: "Historial", historyEmpty: "No hay versiones guardadas.", restoreConfirm: "¿Restaurar esta versión?",
       extract: "Extraer", move: "Mover", movePrompt: "Carpeta de destino:", thisFolder: "Esta carpeta", photoUpload: "Foto",
+      loading: "Cargando…",
       ok: "Aceptar", cancel: "Cancelar",
     },
     it: {
@@ -360,6 +365,7 @@ const i18n = (() => {
       shares: "Condivisioni attive", revoke: "Revoca", shareEmpty: "Nessuna condivisione attiva.",
       history: "Cronologia", historyEmpty: "Nessuna versione salvata.", restoreConfirm: "Ripristinare questa versione?",
       extract: "Estrai", move: "Sposta", movePrompt: "Cartella di destinazione:", thisFolder: "Questa cartella", photoUpload: "Foto",
+      loading: "Caricamento…",
       ok: "OK", cancel: "Annulla",
     },
     pt: {
@@ -415,6 +421,7 @@ const i18n = (() => {
       shares: "Compartilhamentos ativos", revoke: "Revogar", shareEmpty: "Nenhum compartilhamento ativo.",
       history: "Histórico", historyEmpty: "Nenhuma versão salva.", restoreConfirm: "Restaurar esta versão?",
       extract: "Extrair", move: "Mover", movePrompt: "Pasta de destino:", thisFolder: "Esta pasta", photoUpload: "Foto",
+      loading: "Carregando…",
       ok: "OK", cancel: "Cancelar",
     },
     ru: {
@@ -470,6 +477,7 @@ const i18n = (() => {
       shares: "Активные ссылки", revoke: "Отозвать", shareEmpty: "Нет активных ссылок.",
       history: "История", historyEmpty: "Нет сохранённых версий.", restoreConfirm: "Восстановить эту версию?",
       extract: "Распаковать", move: "Переместить", movePrompt: "Папка назначения:", thisFolder: "Эта папка", photoUpload: "Фото",
+      loading: "Загрузка…",
       ok: "ОК", cancel: "Отмена",
     },
     zh: {
@@ -525,6 +533,7 @@ const i18n = (() => {
       shares: "活动分享", revoke: "撤销", shareEmpty: "没有活动分享。",
       history: "历史记录", historyEmpty: "没有保存的版本。", restoreConfirm: "恢复此版本？",
       extract: "解压", move: "移动", movePrompt: "目标文件夹：", thisFolder: "当前文件夹", photoUpload: "照片",
+      loading: "加载中…",
       ok: "确定", cancel: "取消",
     },
     ja: {
@@ -580,6 +589,7 @@ const i18n = (() => {
       shares: "有効な共有", revoke: "取り消す", shareEmpty: "有効な共有はありません。",
       history: "履歴", historyEmpty: "保存されたバージョンはありません。", restoreConfirm: "このバージョンを復元しますか？",
       extract: "展開", move: "移動", movePrompt: "移動先フォルダー：", thisFolder: "このフォルダー", photoUpload: "写真",
+      loading: "読み込み中…",
       ok: "OK", cancel: "キャンセル",
     },
   };
