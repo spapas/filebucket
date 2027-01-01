@@ -22,6 +22,14 @@ func newTestServer(t *testing.T) (*Store, http.Handler) {
 	return st, newRouter(st)
 }
 
+// jsonReq builds a POST/PUT request with a JSON body and the Content-Type the
+// API requires for JSON endpoints.
+func jsonReq(method, target, body string) *http.Request {
+	req := httptest.NewRequest(method, target, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	return req
+}
+
 func TestListAndUploadHandlers(t *testing.T) {
 	st, h := newTestServer(t)
 
@@ -136,7 +144,7 @@ func TestTrashHandlers(t *testing.T) {
 
 	post := func(path, body string) *httptest.ResponseRecorder {
 		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest("POST", path, strings.NewReader(body)))
+		h.ServeHTTP(rec, jsonReq("POST", path, body))
 		return rec
 	}
 	if rec := post("/api/delete", `{"path":"a.txt"}`); rec.Code != http.StatusOK {
@@ -234,7 +242,7 @@ func TestReadOnlyMode(t *testing.T) {
 func TestNewFileAndInfoHandlers(t *testing.T) {
 	st, h := newTestServer(t)
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("POST", "/api/newfile", strings.NewReader(`{"path":"note.md"}`)))
+	h.ServeHTTP(rec, jsonReq("POST", "/api/newfile", `{"path":"note.md"}`))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("newfile = %d, body=%s", rec.Code, rec.Body)
 	}
@@ -242,12 +250,12 @@ func TestNewFileAndInfoHandlers(t *testing.T) {
 		t.Fatalf("new file = %v, %v", info, err)
 	}
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("POST", "/api/newfile", strings.NewReader(`{"path":"note.md"}`)))
+	h.ServeHTTP(rec, jsonReq("POST", "/api/newfile", `{"path":"note.md"}`))
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("duplicate newfile = %d, want 409", rec.Code)
 	}
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("POST", "/api/newfile", strings.NewReader(`{"path":"x.bin"}`)))
+	h.ServeHTTP(rec, jsonReq("POST", "/api/newfile", `{"path":"x.bin"}`))
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("bad newfile type = %d, want 400", rec.Code)
 	}
@@ -273,12 +281,12 @@ func TestReadOnlyBlocksNewFile(t *testing.T) {
 	os.WriteFile(filepath.Join(st.Root(), "a.txt"), []byte("hi"), 0o644)
 	h := newRouterCfg(st, routerConfig{ReadOnly: true, ShareSecret: "s"})
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("POST", "/api/newfile", strings.NewReader(`{"path":"a.md"}`)))
+	h.ServeHTTP(rec, jsonReq("POST", "/api/newfile", `{"path":"a.md"}`))
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("newfile in read-only = %d, want 403", rec.Code)
 	}
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("POST", "/api/share", strings.NewReader(`{"path":"a.txt"}`)))
+	h.ServeHTTP(rec, jsonReq("POST", "/api/share", `{"path":"a.txt"}`))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("share in read-only = %d, want 200", rec.Code)
 	}
@@ -410,7 +418,7 @@ func TestUploadRejectedPathLogsReason(t *testing.T) {
 func TestOversizedJSONReturns413(t *testing.T) {
 	_, h := newTestServer(t)
 	big := strings.Repeat("x", maxJSONBytes+1)
-	req := httptest.NewRequest("POST", "/api/mkdir", strings.NewReader(`{"path":"`+big+`"}`))
+	req := jsonReq("POST", "/api/mkdir", `{"path":"`+big+`"}`)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusRequestEntityTooLarge {
@@ -422,7 +430,7 @@ func TestRenameConflictReturns409(t *testing.T) {
 	st, h := newTestServer(t)
 	os.WriteFile(filepath.Join(st.Root(), "a.txt"), []byte("a"), 0o644)
 	os.WriteFile(filepath.Join(st.Root(), "b.txt"), []byte("b"), 0o644)
-	req := httptest.NewRequest("POST", "/api/rename", strings.NewReader(`{"from":"a.txt","to":"b.txt"}`))
+	req := jsonReq("POST", "/api/rename", `{"from":"a.txt","to":"b.txt"}`)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusConflict {

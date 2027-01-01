@@ -9,6 +9,15 @@ import (
 	"strings"
 )
 
+// maxZipArchive bounds the temporary archive written before a download starts.
+// It uses the store's upload limit so a download cannot fill the data volume.
+func (s *Store) maxZipArchive() int64 {
+	if s.maxUpload > 0 {
+		return s.maxUpload
+	}
+	return 1 << 30
+}
+
 type zipItem struct {
 	full string
 	name string
@@ -35,14 +44,20 @@ func (s *Store) prepareZip(rels []string) ([]zipItem, error) {
 			if err != nil {
 				return nil, ErrBadPath
 			}
+			if err := s.canonicalWithinRoot(full); err != nil {
+				return nil, err
+			}
+			if name == "." || name == ".." || strings.HasPrefix(name, ".."+string(filepath.Separator)) {
+				return nil, ErrBadPath
+			}
 			items = append(items, zipItem{full: full, name: filepath.ToSlash(name), info: info})
 			continue
 		}
 		err = filepath.WalkDir(full, func(p string, d os.DirEntry, walkErr error) error {
 			if walkErr != nil {
-				return nil
+				return walkErr
 			}
-			if strings.HasPrefix(d.Name(), hiddenPrefix) {
+			if hasHiddenName(d.Name()) {
 				if d.IsDir() {
 					return filepath.SkipDir
 				}
@@ -53,10 +68,16 @@ func (s *Store) prepareZip(rels []string) ([]zipItem, error) {
 			}
 			info, err := d.Info()
 			if err != nil {
-				return nil
+				return err
 			}
 			name, err := filepath.Rel(s.root, p)
 			if err != nil {
+				return err
+			}
+			if name == "." || name == ".." || strings.HasPrefix(name, ".."+string(filepath.Separator)) {
+				return ErrBadPath
+			}
+			if hasHiddenSegments(name) {
 				return nil
 			}
 			items = append(items, zipItem{full: p, name: filepath.ToSlash(name), info: info})
@@ -90,7 +111,7 @@ func cleanZipName(raw string) (string, error) {
 		return "", ErrBadPath
 	}
 	for _, seg := range strings.Split(raw, "/") {
-		if seg == "" || seg == "." || seg == ".." || strings.HasPrefix(seg, hiddenPrefix) {
+		if seg == "" || seg == "." || seg == ".." || hasHiddenName(seg) {
 			return "", ErrBadPath
 		}
 	}
@@ -112,12 +133,20 @@ func (s *Store) ExtractZip(rel string) error {
 		return err
 	}
 	destRel := strings.TrimSuffix(filepath.ToSlash(rel), path.Ext(rel))
-	destFull, err := s.resolve(destRel)
+	destKey, err := s.resolve(destRel)
+	if err != nil {
+		return err
+	}
+	unlock := s.locks.lock(destKey)
+	defer unlock()
+	destFull, err := s.resolveWrite(destRel)
 	if err != nil {
 		return err
 	}
 	if _, err := os.Lstat(destFull); err == nil {
 		return ErrExists
+	} else if !os.IsNotExist(err) {
+		return err
 	}
 	f, err := os.Open(full)
 	if err != nil {
@@ -148,6 +177,14 @@ func (s *Store) ExtractZip(rel string) error {
 	if err := os.MkdirAll(destFull, dirPerm); err != nil {
 		return err
 	}
+	// Re-validate immediately after creating the destination directory.
+	destFull, err = s.resolveWrite(destRel)
+	if err != nil {
+		return err
+	}
+	if err := s.canonicalWithinRoot(destFull); err != nil {
+		return err
+	}
 	cleanup := true
 	defer func() {
 		if cleanup {
@@ -162,19 +199,27 @@ func (s *Store) ExtractZip(rel string) error {
 			return ErrBadPath
 		}
 		if zf.FileInfo().IsDir() {
-			if err := os.MkdirAll(target, dirPerm); err != nil {
+			if err := s.mkdirValidated(target); err != nil {
 				return err
 			}
 			continue
 		}
-		if err := os.MkdirAll(filepath.Dir(target), dirPerm); err != nil {
+		if err := s.mkdirValidated(filepath.Dir(target)); err != nil {
+			return err
+		}
+		relTarget, err := s.relToRoot(target)
+		if err != nil {
+			return err
+		}
+		safeTarget, err := s.resolveWrite(relTarget)
+		if err != nil {
 			return err
 		}
 		rc, err := zf.Open()
 		if err != nil {
 			return err
 		}
-		err = s.writeAtomic(target, &capReader{r: rc, used: &written, max: s.maxUpload})
+		err = s.writeAtomic(safeTarget, &capReader{r: rc, used: &written, max: s.maxUpload})
 		rc.Close()
 		if err != nil {
 			return err
@@ -182,6 +227,78 @@ func (s *Store) ExtractZip(rel string) error {
 	}
 	cleanup = false
 	return nil
+}
+
+// mkdirValidated re-resolves the deepest existing ancestor before creating a
+// directory, so an extraction cannot follow a swapped symlink out of root.
+func (s *Store) mkdirValidated(full string) error {
+	rel, err := s.relToRoot(full)
+	if err != nil {
+		return err
+	}
+	safe, err := s.resolveWrite(rel)
+	if err != nil {
+		return err
+	}
+	return os.MkdirAll(safe, dirPerm)
+}
+
+// zipToTemp writes the complete archive to a hidden temp file in the system
+// scratch directory (os.TempDir / TMPDIR), never inside the served data root:
+// downloads must work when that volume is mounted read-only. Every preparation
+// or read error is returned before any response bytes are sent, so clients
+// never receive a truncated 200 response.
+func (s *Store) zipToTemp(items []zipItem) (string, int64, error) {
+	tmp, err := os.CreateTemp("", tmpPrefix+"zip-*")
+	if err != nil {
+		return "", 0, err
+	}
+	name := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(name)
+		}
+	}()
+	cw := &capWriter{w: tmp, max: s.maxZipArchive()}
+	if err := writeZip(cw, items); err != nil {
+		tmp.Close()
+		return "", 0, err
+	}
+	if err := tmp.Close(); err != nil {
+		return "", 0, err
+	}
+	info, err := os.Stat(name)
+	if err != nil {
+		return "", 0, err
+	}
+	cleanup = false
+	return name, info.Size(), nil
+}
+
+// buildZip validates rels, builds the whole archive and returns the temp file
+// path and size. Callers must remove the file.
+func (s *Store) buildZip(rels []string) (string, int64, error) {
+	items, err := s.prepareZip(rels)
+	if err != nil {
+		return "", 0, err
+	}
+	return s.zipToTemp(items)
+}
+
+type capWriter struct {
+	w    io.Writer
+	used int64
+	max  int64
+}
+
+func (c *capWriter) Write(p []byte) (int, error) {
+	if c.used+int64(len(p)) > c.max {
+		return 0, ErrTooBig
+	}
+	n, err := c.w.Write(p)
+	c.used += int64(n)
+	return n, err
 }
 
 func writeZip(w io.Writer, items []zipItem) error {

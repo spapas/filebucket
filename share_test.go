@@ -25,7 +25,7 @@ func newShareRouter(t *testing.T, st *Store) http.Handler {
 
 func postShare(t *testing.T, h http.Handler, path string) (string, int64) {
 	t.Helper()
-	req := httptest.NewRequest("POST", "http://files.test/api/share", strings.NewReader(`{"path":"`+path+`"}`))
+	req := jsonReq("POST", "http://files.test/api/share", `{"path":"`+path+`"}`)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -154,7 +154,7 @@ func TestShareFolderListingAndTraversal(t *testing.T) {
 func TestShareDisabledAndCreateErrors(t *testing.T) {
 	st, h := newTestServer(t)
 	os.WriteFile(filepath.Join(st.Root(), "a.txt"), []byte("hi"), 0o644)
-	req := httptest.NewRequest("POST", "/api/share", strings.NewReader(`{"path":"a.txt"}`))
+	req := jsonReq("POST", "/api/share", `{"path":"a.txt"}`)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusForbidden {
@@ -169,7 +169,7 @@ func TestShareDisabledAndCreateErrors(t *testing.T) {
 		`not json`:               http.StatusBadRequest,
 	} {
 		rec = httptest.NewRecorder()
-		sh.ServeHTTP(rec, httptest.NewRequest("POST", "/api/share", strings.NewReader(body)))
+		sh.ServeHTTP(rec, jsonReq("POST", "/api/share", body))
 		if rec.Code != want {
 			t.Errorf("share create %s = %d, want %d", body, rec.Code, want)
 		}
@@ -181,7 +181,7 @@ func TestShareURLConfig(t *testing.T) {
 	os.WriteFile(filepath.Join(st.Root(), "a.txt"), []byte("hi"), 0o644)
 
 	h := newRouterCfg(st, routerConfig{ShareSecret: "s", ShareHost: "share.test", ShareTTL: time.Hour})
-	req := httptest.NewRequest("POST", "http://files.test/api/share", strings.NewReader(`{"path":"a.txt"}`))
+	req := jsonReq("POST", "http://files.test/api/share", `{"path":"a.txt"}`)
 	req.Header.Set("X-Forwarded-Proto", "https")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -191,7 +191,7 @@ func TestShareURLConfig(t *testing.T) {
 
 	h = newRouterCfg(st, routerConfig{ShareSecret: "s", ShareHost: "share.test", ShareBase: "https://s.example.com/", ShareTTL: time.Hour})
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("POST", "http://files.test/api/share", strings.NewReader(`{"path":"a.txt"}`)))
+	h.ServeHTTP(rec, jsonReq("POST", "http://files.test/api/share", `{"path":"a.txt"}`))
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"url":"https://s.example.com/s/`) {
 		t.Fatalf("base share url = %d %s", rec.Code, rec.Body)
 	}

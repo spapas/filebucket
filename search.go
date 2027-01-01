@@ -148,7 +148,7 @@ func (s *Store) Search(query string) []Hit {
 		if len(hits) >= maxHits || scanned >= maxScanned {
 			return filepath.SkipAll
 		}
-		if strings.HasPrefix(d.Name(), hiddenPrefix) {
+		if hasHiddenName(d.Name()) {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}
@@ -157,8 +157,9 @@ func (s *Store) Search(query string) []Hit {
 		if d.IsDir() {
 			return nil
 		}
-		// Never follow symlinks: target may live outside the root.
-		if d.Type()&os.ModeSymlink != 0 {
+		// Never follow symlinks or Windows junctions: the target may live
+		// outside the root.
+		if _, isLink, _ := pathLink(full); isLink {
 			return nil
 		}
 		rel, err := filepath.Rel(s.root, full)

@@ -1,7 +1,17 @@
 "use strict";
 
-// App shell cache: lets the UI open offline. /api and /files stay online.
-const CACHE = "filebucket-v4";
+// App shell cache: lets the UI open offline. /api, /s, /files and /healthz
+// stay online and are never cached.
+const CACHE = "filebucket-v5";
+
+// Only same-origin, successful, cacheable (basic) responses may enter the
+// cache. Share pages send Cache-Control: no-store and must not be stored.
+function cacheable(res) {
+  if (!res || !res.ok || res.type !== "basic") return false;
+  const cc = (res.headers.get("cache-control") || "").toLowerCase();
+  if (cc.includes("no-store") || cc.includes("private")) return false;
+  return true;
+}
 
 async function cacheShell() {
   const cache = await caches.open(CACHE);
@@ -14,7 +24,7 @@ async function cacheShell() {
   const re = /(?:src|href)="(\/[^"#]*\.(?:css|js|svg|json)(?:\?[^"]*)?)"/g;
   for (const m of html.matchAll(re)) {
     const res = await fetch(m[1], { cache: "no-store" });
-    if (res.ok) {
+    if (cacheable(res)) {
       await cache.put(m[1], res);
     }
   }
@@ -40,13 +50,13 @@ self.addEventListener("fetch", (ev) => {
   if (req.method !== "GET") return;
   const url = new URL(req.url);
   if (url.origin !== location.origin) return;
-  if (url.pathname.startsWith("/api/") || url.pathname === "/files" || url.pathname === "/healthz") return;
+  if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/s/") || url.pathname === "/files" || url.pathname === "/healthz") return;
 
   // Network-first keeps online clients on one consistent version; the cache
   // only serves when offline.
   ev.respondWith(
     fetch(req, { cache: "no-store" }).then((res) => {
-      if (res.ok) {
+      if (cacheable(res)) {
         const copy = res.clone();
         caches.open(CACHE).then((c) => c.put(req, copy));
       }

@@ -22,7 +22,9 @@ database, no auth. Put Cloudflare in front for access control.
   deep links and browser back/forward work.
 - Soft delete to a trash folder with restore, permanent delete and empty
   trash.
-- Download a folder or selected items as a streamed ZIP archive.
+- Download a folder or selected items as a ZIP archive (built to a temp file
+  in the system scratch dir with Content-Length so errors surface before the
+  download starts and read-only bucket volumes still work).
 - Edit `.txt` and `.md` in the browser; markdown preview rendered server-side.
   Saves detect concurrent changes and unsaved drafts are kept locally.
 - Open `.html`, images, PDF, audio and video in a new tab. HTML runs in a CSP
@@ -142,7 +144,11 @@ sudo chown -R 65532:65532 ./data
 docker compose up -d --build
 ```
 
-`FROM scratch`, static binary, no shell, runs as uid 65532.
+`FROM scratch`, static binary, no shell, runs as uid 65532. The image
+contains a writable `/tmp` owned by that uid and sets `TMPDIR=/tmp`; ZIP
+downloads are built there (never in `BUCKET_ROOT`), so the bucket volume can
+be mounted read-only. When running the binary outside Docker, set `TMPDIR`
+(or rely on the OS default scratch dir) to a writable location.
 
 ## Deploy (home server + Cloudflare)
 
@@ -205,6 +211,24 @@ Measured on Docker Desktop (Windows), idle after start:
 - RAM: **2.3 MiB**
 - CPU idle: 0%
 - Binary: ~8 MB (Windows), ~7 MB (Linux)
+
+## Security notes
+
+- State-changing requests (`POST`, `PUT`, `DELETE`, ...) are rejected when the
+  browser reports a cross-site `Origin` or `Sec-Fetch-Site`. Non-browser
+  clients that send neither header keep working. JSON endpoints require
+  `Content-Type: application/json`; uploads stay `multipart/form-data`.
+- All writes canonicalize the deepest existing ancestor (following symlinks
+  and Windows junctions) and refuse destinations outside `BUCKET_ROOT` or
+  through a link.
+- Internal `.fb-*` names are reserved case-insensitively, so `.FB-shares.json`
+  cannot alias the share registry on Windows or default macOS volumes.
+- Drop-box uploads never overwrite: a name clash is saved as `file (1).ext`.
+  A failed multipart request commits no files (parts are staged first).
+  Upload commits copy to a hidden temp file beside the destination when the
+  staging directory and destination are on different filesystems (mounted
+  sub-volumes).
+- Share tokens are redacted from request logs (`/s/[redacted]`).
 
 ## Tests
 

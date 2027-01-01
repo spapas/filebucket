@@ -11,3 +11,8 @@ services:
     # Bind-mounted ./data must be writable by uid 65532:
     #   sudo chown -R 65532:65532 ./data
     # or override here: user: "1000:1000"
+    # ZIP downloads are built in TMPDIR (the image's own writable /tmp, so the
+    # bucket volume may be read-only). To keep those temp files off the
+    # container's writable layer, add e.g.:
+    #   tmpfs: [/tmp]
+    # or mount a volume at /tmp owned by uid 65532.

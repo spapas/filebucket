@@ -37,6 +37,9 @@ const state = {
   trashView: false,
   selected: new Set(),
   loadSeq: 0,
+  searchSeq: 0,
+  trashSeq: 0,
+  editorSeq: 0,
   favs: getList(PREF_KEYS.favs),
   recent: getList(PREF_KEYS.recent),
   searches: getList(PREF_KEYS.searches),
@@ -195,18 +198,22 @@ async function refreshShares() {
 }
 
 async function restoreHistory(id) {
-  if (!state.editing) return;
+  const ed = state.editing;
+  if (!ed) return;
+  const path = ed.path;
   if (!await askConfirm(t("restore"), t("restoreConfirm"))) return;
+  if (state.editing !== ed) return;
   try {
     const out = await api("/api/history/restore", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ path: state.editing.path, id }),
+      body: JSON.stringify({ path, id }),
     });
+    if (state.editing !== ed) return;
     $("#edText").value = out.text;
-    state.editing.saved = out.text;
-    if (out.etag) state.editing.etag = out.etag;
-    clearDraft(state.editing.path);
+    ed.saved = out.text;
+    if (out.etag) ed.etag = out.etag;
+    clearDraft(path);
     updateWordCount();
     if (!$("#edPrev").hidden) {
       $("#edPrev").hidden = true;
@@ -218,11 +225,13 @@ async function restoreHistory(id) {
 }
 
 async function openHistory() {
-  if (!state.editing) return;
+  const ed = state.editing;
+  if (!ed) return;
   let entries;
   try {
-    entries = await api("/api/history?path=" + encodeURIComponent(state.editing.path));
+    entries = await api("/api/history?path=" + encodeURIComponent(ed.path));
   } catch (e) { flashErr(e); return; }
+  if (state.editing !== ed) return;
   const list = $("#historyList");
   list.innerHTML = entries.length
     ? entries.map((h) => `<div class="dlg-row">
@@ -236,13 +245,14 @@ async function openHistory() {
 }
 
 async function extractZip(path) {
+  const basePath = state.path;
   try {
     await api("/api/extract", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ path }),
     });
-    await load(state.path);
+    if (stillInFolder(basePath)) await load(basePath);
     updateControls();
   } catch (e) { flashErr(e); }
 }
@@ -493,6 +503,7 @@ function setTheme(theme, persist) {
 
 async function load(path, push = false) {
   const seq = ++state.loadSeq;
+  ++state.editorSeq; // cancels any editor still loading from an earlier click
   path = normPath(path);
   if (push && path === state.path && !state.trashView && !state.search) push = false;
   state.path = path;
@@ -790,6 +801,9 @@ function renderTrash(items) {
 }
 
 async function showTrash() {
+  const seq = ++state.trashSeq;
+  ++state.loadSeq;
+  ++state.searchSeq;
   state.trashView = true;
   state.search = "";
   state.selected.clear();
@@ -801,9 +815,10 @@ async function showTrash() {
   try {
     items = await api("/api/trash");
   } catch (e) {
-    flashErr(e);
+    if (seq === state.trashSeq) flashErr(e);
     return;
   }
+  if (seq !== state.trashSeq || !state.trashView) return;
   renderTrash(items);
 }
 
@@ -840,32 +855,38 @@ async function emptyTrash() {
 
 // ---- folder + upload -----------------------------------------------------
 
+function stillInFolder(basePath) {
+  return state.path === basePath && !state.search && !state.trashView;
+}
+
 async function makeFolder() {
+  const basePath = state.path;
   const name = await askText(t("newFolder"), t("folderPrompt"), "");
   if (!name || !name.trim()) return;
   try {
     await api("/api/mkdir", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ path: join(state.path, name.trim()) }),
+      body: JSON.stringify({ path: join(basePath, name.trim()) }),
     });
-    await load(state.path);
+    if (stillInFolder(basePath)) await load(basePath);
   } catch (e) { flashErr(e); }
 }
 
 async function makeFile() {
+  const basePath = state.path;
   let name = await askText(t("newFile"), t("fileNamePrompt"), "note.md");
   if (!name || !name.trim()) return;
   name = name.trim();
   if (!name.includes(".")) name += ".md";
-  const path = join(state.path, name);
+  const path = join(basePath, name);
   try {
     await api("/api/newfile", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ path }),
     });
-    await load(state.path);
+    if (stillInFolder(basePath)) await load(basePath);
     await openEditor(path, /\.(md|markdown)$/i.test(name) ? "markdown" : "text");
   } catch (e) { flashErr(e); }
 }
@@ -895,6 +916,9 @@ function uploadGroup(targetDir, items, onProgress) {
 
 async function uploadItems(items) {
   if (!items.length) return;
+  // The destination folder is fixed when the upload starts, even if the user
+  // navigates elsewhere while the confirmation dialog or the upload runs.
+  const basePath = state.path;
   items = items.map((it) => ({ file: it.file, dir: it.dir || "", name: it.file.name }));
   const existing = new Set(state.entries.filter((e) => !e.dir).map((e) => e.name.toLowerCase()));
   const dups = items.filter((it) => !it.dir && existing.has(it.name.toLowerCase()));
@@ -931,16 +955,18 @@ async function uploadItems(items) {
   flash(t("uploadProgress", { n: 0 }));
   try {
     for (const [dir, group] of groups) {
-      const target = normPath(join(state.path, dir));
+      const target = normPath(join(basePath, dir));
       await uploadGroup(target, group, (loaded) => {
         const pct = Math.min(100, Math.round((doneBytes + loaded) / totalBytes * 100));
         flash(t("uploadProgress", { n: pct }));
       });
       doneBytes += group.reduce((sum, it) => sum + (it.file.size || 0), 0);
     }
-    await load(state.path);
+    if (stillInFolder(basePath)) await load(basePath);
   } catch (e) {
     flashErr(e);
+    // Refresh so a commit-phase failure still shows whatever was saved.
+    if (stillInFolder(basePath)) await load(basePath);
   } finally {
     btn.disabled = false;
   }
@@ -1047,13 +1073,17 @@ function applyMd(action) {
 }
 
 async function openEditor(path, cat) {
+  // Only the latest open request may fill the editor: an older, slower
+  // response must never overwrite what the user opened later.
+  const seq = ++state.editorSeq;
   let data;
   try {
     data = await api("/api/text?path=" + encodeURIComponent(path));
   } catch (e) {
-    flashErr(e);
+    if (seq === state.editorSeq) flashErr(e);
     return;
   }
+  if (seq !== state.editorSeq) return;
   let text = data.text;
   const raw = getPref(draftKey(path), "");
   if (raw) {
@@ -1066,6 +1096,7 @@ async function openEditor(path, cat) {
       clearDraft(path);
     }
   }
+  if (seq !== state.editorSeq) return;
   state.editing = { path, cat, saved: data.text, etag: data.etag };
   $("#edTitle").textContent = path;
   $("#edText").value = text;
@@ -1088,25 +1119,31 @@ function putText(path, body, etag) {
 }
 
 async function saveEditor() {
-  if (!state.editing) return;
-  const path = state.editing.path;
+  // Capture the editor being saved: a slow request or a conflict dialog must
+  // never update the state of an editor the user opened afterwards.
+  const ed = state.editing;
+  if (!ed) return;
+  const path = ed.path;
   const text = $("#edText").value;
   const btn = $("#save");
   btn.disabled = true;
   try {
     let out;
     try {
-      out = await putText(path, text, state.editing.etag);
+      out = await putText(path, text, ed.etag);
     } catch (e) {
       if (e.status !== 409) throw e;
       if (!await askConfirm(t("save"), t("conflictConfirm"))) return;
+      if (state.editing !== ed) return;
       out = await putText(path, text, "");
     }
-    state.editing.saved = text;
-    if (out && out.etag) state.editing.etag = out.etag;
+    ed.saved = text;
+    if (out && out.etag) ed.etag = out.etag;
     clearDraft(path);
-    btn.textContent = t("saved");
-    setTimeout(() => { btn.textContent = t("save"); }, 900);
+    if (state.editing === ed) {
+      btn.textContent = t("saved");
+      setTimeout(() => { if (state.editing === ed) btn.textContent = t("save"); }, 900);
+    }
   } catch (e) {
     flashErr(e);
   } finally {
@@ -1184,6 +1221,8 @@ function rememberSearch(q) {
 }
 
 async function runSearch(q) {
+  const seq = ++state.searchSeq;
+  ++state.loadSeq;
   state.search = q;
   state.trashView = false;
   state.selected.clear();
@@ -1196,9 +1235,10 @@ async function runSearch(q) {
   try {
     hits = await api("/api/search?q=" + encodeURIComponent(q));
   } catch (e) {
-    flashErr(e);
+    if (seq === state.searchSeq) flashErr(e);
     return;
   }
+  if (seq !== state.searchSeq || state.search !== q) return;
   rememberSearch(q);
   showBrowse();
   $("#list").hidden = hits.length === 0;
@@ -1557,6 +1597,7 @@ $("#back").onclick = async () => {
   }
   if (state.editing) clearDraft(state.editing.path);
   state.editing = null;
+  ++state.editorSeq;
   load(state.path);
 };
 $("#save").onclick = saveEditor;
@@ -1683,10 +1724,11 @@ async function refreshCurrent() {
   if (refreshBusy || document.hidden || state.editing || state.search || state.trashView) return;
   if (!$("#lightbox").hidden || $("#infoDlg").open || $("#historyDlg").open || $("#sharesDlg").open) return;
   const pathAtStart = state.path;
+  const seqAtStart = state.loadSeq;
   refreshBusy = true;
   try {
     const entries = await api("/api/list?path=" + encodeURIComponent(pathAtStart));
-    if (state.path !== pathAtStart || state.editing || state.search || state.trashView) return;
+    if (seqAtStart !== state.loadSeq || state.path !== pathAtStart || state.editing || state.search || state.trashView) return;
     const sig = (arr) => JSON.stringify(arr.map((e) => [e.name, e.dir, e.size, e.mod, e.cat]));
     if (sig(entries) === sig(state.entries)) return;
     const keep = new Set(entries.map((e) => e.path));
