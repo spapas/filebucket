@@ -409,7 +409,9 @@ func cleanShareSubpath(raw string) (string, error) {
 		return "", ErrBadPath
 	}
 	for _, seg := range strings.Split(raw, "/") {
-		if seg == "" || seg == "." || seg == ".." || strings.HasPrefix(seg, hiddenPrefix) {
+		// hasHiddenName is case-insensitive: .FB-shares.json is the same
+		// file as .fb-shares.json on Windows and default macOS volumes.
+		if seg == "" || seg == "." || seg == ".." || hasHiddenName(seg) {
 			return "", ErrBadPath
 		}
 	}
@@ -529,22 +531,23 @@ func (a *api) shareGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Query().Get("zip") != "" {
-		items, err := a.store.prepareZip([]string{targetRel})
+		// Build the whole archive before sending headers so a read error can
+		// never turn into a truncated but seemingly successful 200.
+		temp, size, err := a.store.buildZip([]string{targetRel})
 		if err != nil {
-			http.NotFound(w, r)
+			// Nothing has been written yet: report the real status (404/400/
+			// 413/500) instead of an apparently successful truncated archive.
+			fail(w, err)
 			return
 		}
-		h := w.Header()
-		h.Set("Content-Type", "application/zip")
-		h.Set("X-Robots-Tag", "noindex")
-		h.Set("Cache-Control", "no-store")
-		cd := mime.FormatMediaType("attachment", map[string]string{"filename": path.Base(targetRel) + ".zip"})
-		if cd == "" {
-			cd = "attachment"
-		}
-		h.Set("Content-Disposition", cd)
-		if err := writeZip(w, items); err != nil {
+		defer os.Remove(temp)
+		err = serveZipFile(w, temp, path.Base(targetRel)+".zip", size, func(h http.Header) {
+			h.Set("X-Robots-Tag", "noindex")
+			h.Set("Cache-Control", "no-store")
+		})
+		if err != nil {
 			log.Printf("share zip: %v", err)
+			fail(w, err)
 		}
 		return
 	}
@@ -586,6 +589,14 @@ func (a *api) shareUpload(w http.ResponseWriter, r *http.Request) {
 		fail(w, ErrBadMultipart)
 		return
 	}
+	// Drop uploads never replace existing files and every part is staged
+	// first: a failed or oversized request commits nothing.
+	batch, err := a.store.NewUploadBatch(payload.Path, true)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	defer batch.Abort()
 	for {
 		part, err := mr.NextPart()
 		if errors.Is(err, io.EOF) {
@@ -600,22 +611,35 @@ func (a *api) shareUpload(w http.ResponseWriter, r *http.Request) {
 			part.Close()
 			continue
 		}
-		p, err := a.store.Upload(payload.Path, name, part)
-		part.Close()
-		if err != nil {
+		if err := batch.Add(name, part); err != nil {
+			part.Close()
 			log.Printf("share upload: dir=%q filename=%q: %v", payload.Path, name, err)
 			fail(w, err)
 			return
 		}
+		part.Close()
+	}
+	saved, err := batch.Commit()
+	if err != nil {
+		log.Printf("share upload: dir=%q: %v", payload.Path, err)
+		fail(w, err)
+		return
+	}
+	for _, p := range saved {
 		a.store.Log("upload", p)
 	}
-	http.Redirect(w, r, "/s/"+url.PathEscape(token)+"?ok=1", http.StatusSeeOther)
+	http.Redirect(w, r, "/s/"+url.PathEscape(token)+"?ok="+strconv.Itoa(len(saved)), http.StatusSeeOther)
 }
 
 func (a *api) shareDropPage(w http.ResponseWriter, r *http.Request, token string) {
 	uploaded := ""
-	if r.URL.Query().Get("ok") != "" {
-		uploaded = `<p class="ok">Uploaded.</p>`
+	if ok := r.URL.Query().Get("ok"); ok != "" {
+		n, err := strconv.Atoi(ok)
+		if err == nil && n > 1 {
+			uploaded = `<p class="ok">Uploaded ` + strconv.Itoa(n) + ` files. Existing files were not overwritten; duplicates were saved with a new name.</p>`
+		} else {
+			uploaded = `<p class="ok">Uploaded. Existing files were not overwritten; a duplicate is saved with a new name.</p>`
+		}
 	}
 	page := `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>Drop files</title>` +
 		`<style>body{margin:0;font:15px/1.5 system-ui,sans-serif;background:#f5f6fa;color:#1d2433}main{max-width:560px;margin:0 auto;padding:32px 20px}h1{font-size:20px;margin:0 0 6px}p.sub{margin:0 0 20px;color:#6c7587;font-size:13px}form{display:flex;flex-direction:column;gap:12px;padding:20px;background:#fff;border:1px solid #e2e5ed;border-radius:12px}input[type=file]{font:inherit}button{font:inherit;font-weight:500;color:#fff;background:#2563eb;border:0;border-radius:8px;padding:9px 14px;cursor:pointer;align-self:flex-start}p.ok{margin:0 0 12px;color:#15803d;font-weight:600}</style></head><body><main>` +

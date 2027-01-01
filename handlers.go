@@ -11,10 +11,13 @@ import (
 	"io/fs"
 	"log"
 	"mime"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -115,11 +118,104 @@ func newRouterCfg(st *Store, cfg routerConfig) http.Handler {
 		mux.HandleFunc("POST /share-target", a.shareTarget)
 	}
 
-	var handler http.Handler = mux
+	var handler http.Handler = sameOrigin(mux)
 	if cfg.ShareHost != "" {
 		handler = shareHostGate(handler, cfg.ShareHost)
 	}
 	return logReq(handler)
+}
+
+// sameOrigin blocks cross-site state-changing requests. Browsers attach Origin
+// and/or Sec-Fetch-Site to cross-origin writes; non-browser clients (curl,
+// scripts) normally send neither and stay allowed. Endpoints that accept JSON
+// additionally require application/json so a plain HTML form cannot reach them.
+func sameOrigin(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodTrace:
+			next.ServeHTTP(w, r)
+			return
+		}
+		if !sameOriginRequest(r) {
+			http.Error(w, "cross-site request forbidden", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func sameOriginRequest(r *http.Request) bool {
+	if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" {
+		if sfs != "same-origin" && sfs != "none" {
+			return false
+		}
+	}
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return true
+	}
+	if strings.EqualFold(origin, "null") {
+		return false
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	reqName, reqPort := splitHostPortLoose(r.Host)
+	origName := u.Hostname()
+	origPort := u.Port()
+	if !strings.EqualFold(strings.TrimSuffix(reqName, "."), strings.TrimSuffix(origName, ".")) {
+		return false
+	}
+	if origPort == "" {
+		origPort = defaultPort(u.Scheme)
+	}
+	effectiveScheme := "http"
+	if r.TLS != nil {
+		effectiveScheme = "https"
+	}
+	xfp := r.Header.Get("X-Forwarded-Proto")
+	if xfp != "" {
+		if i := strings.IndexByte(xfp, ','); i >= 0 {
+			xfp = xfp[:i]
+		}
+		xfp = strings.ToLower(strings.TrimSpace(xfp))
+		if xfp == "http" || xfp == "https" {
+			effectiveScheme = xfp
+		}
+	}
+	if reqPort == "" {
+		// A TLS-terminating proxy that did not set X-Forwarded-Proto still
+		// sends the browser's https origin; same host is what matters here.
+		if effectiveScheme == "http" && u.Scheme == "https" && r.TLS == nil && r.Header.Get("X-Forwarded-Proto") == "" {
+			return true
+		}
+		reqPort = defaultPort(effectiveScheme)
+	}
+	return origPort == reqPort
+}
+
+func splitHostPortLoose(h string) (string, string) {
+	if host, port, err := net.SplitHostPort(h); err == nil {
+		return host, port
+	}
+	return strings.Trim(h, "[]"), ""
+}
+
+func defaultPort(scheme string) string {
+	if scheme == "https" {
+		return "443"
+	}
+	return "80"
+}
+
+// redactLogPath hides bearer share tokens: /s/<token> is a credential and must
+// never be written to logs or the activity feed.
+func redactLogPath(p string) string {
+	if len(p) > 3 && strings.EqualFold(p[:3], "/s/") {
+		return p[:3] + "[redacted]"
+	}
+	return p
 }
 
 // logReq logs one line per request with status and duration.
@@ -128,7 +224,7 @@ func logReq(next http.Handler) http.Handler {
 		start := time.Now()
 		rec := &statusRec{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(rec, r)
-		log.Printf("%s %s %d %s", r.Method, r.URL.Path, rec.status, time.Since(start).Round(time.Millisecond))
+		log.Printf("%s %s %d %s", r.Method, redactLogPath(r.URL.Path), rec.status, time.Since(start).Round(time.Millisecond))
 	})
 }
 
@@ -199,6 +295,11 @@ const maxJSONBytes = 1 << 20
 // decodeJSON reads a small JSON body and writes the error response itself.
 // Returns false when the caller must stop.
 func decodeJSON(w http.ResponseWriter, r *http.Request, v any) bool {
+	mt, _, ctErr := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if ctErr != nil || !strings.EqualFold(mt, "application/json") {
+		fail(w, ErrUnsupportedMediaType)
+		return false
+	}
 	err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxJSONBytes)).Decode(v)
 	if err == nil {
 		return true
@@ -234,6 +335,8 @@ func fail(w http.ResponseWriter, err error) {
 		status, msg = http.StatusRequestEntityTooLarge, ErrTooBig.Error()
 	case errors.Is(err, ErrReadOnly), errors.Is(err, ErrShareDisabled):
 		status, msg = http.StatusForbidden, err.Error()
+	case errors.Is(err, ErrUnsupportedMediaType):
+		status, msg = http.StatusUnsupportedMediaType, err.Error()
 	case os.IsPermission(err):
 		status, msg = http.StatusForbidden, "forbidden"
 	case errors.Is(err, fs.ErrNotExist):
@@ -498,21 +601,42 @@ func zipFilename(paths []string) string {
 
 func (a *api) zip(w http.ResponseWriter, r *http.Request) {
 	paths := r.URL.Query()["path"]
-	items, err := a.store.prepareZip(paths)
+	temp, size, err := a.store.buildZip(paths)
 	if err != nil {
 		fail(w, err)
 		return
 	}
+	defer os.Remove(temp)
+	if err := serveZipFile(w, temp, zipFilename(paths), size, nil); err != nil {
+		fail(w, err)
+		return
+	}
+}
+
+// serveZipFile opens the finished archive before writing any headers and sets
+// Content-Length so a truncated download is detectable by the client.
+func serveZipFile(w http.ResponseWriter, tempPath, filename string, size int64, extra func(http.Header)) error {
+	f, err := os.Open(tempPath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
 	h := w.Header()
 	h.Set("Content-Type", "application/zip")
-	cd := mime.FormatMediaType("attachment", map[string]string{"filename": zipFilename(paths)})
+	cd := mime.FormatMediaType("attachment", map[string]string{"filename": filename})
 	if cd == "" {
 		cd = "attachment"
 	}
 	h.Set("Content-Disposition", cd)
-	if err := writeZip(w, items); err != nil {
-		log.Printf("zip: %v", err)
+	h.Set("Content-Length", strconv.FormatInt(size, 10))
+	h.Set("X-Content-Type-Options", "nosniff")
+	if extra != nil {
+		extra(h)
 	}
+	if _, err := io.Copy(w, f); err != nil {
+		log.Printf("zip: serving: %v", err)
+	}
+	return nil
 }
 
 func buildVersion() string {
@@ -540,8 +664,8 @@ func (a *api) health(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]string{"status": "ok", "version": buildVersion()})
 }
 
-// upload streams each multipart part straight to disk. Nothing is buffered
-// in memory or /tmp regardless of file size.
+// upload streams each multipart part to a hidden staging directory and only
+// moves files into place after the whole request parses successfully.
 func (a *api) upload(w http.ResponseWriter, r *http.Request) {
 	dir := r.URL.Query().Get("path")
 	r.Body = http.MaxBytesReader(w, r.Body, a.store.MaxUpload())
@@ -551,7 +675,12 @@ func (a *api) upload(w http.ResponseWriter, r *http.Request) {
 		fail(w, ErrBadMultipart)
 		return
 	}
-	saved := []string{}
+	batch, err := a.store.NewUploadBatch(dir, false)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	defer batch.Abort()
 	for {
 		part, err := mr.NextPart()
 		if errors.Is(err, io.EOF) {
@@ -566,15 +695,21 @@ func (a *api) upload(w http.ResponseWriter, r *http.Request) {
 			part.Close()
 			continue
 		}
-		p, err := a.store.Upload(dir, name, part)
-		part.Close()
-		if err != nil {
+		if err := batch.Add(name, part); err != nil {
+			part.Close()
 			log.Printf("upload: dir=%q filename=%q: %v", dir, name, err)
 			fail(w, err)
 			return
 		}
+		part.Close()
+	}
+	saved, err := batch.Commit()
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	for _, p := range saved {
 		a.store.Log("upload", p)
-		saved = append(saved, p)
 	}
 	writeJSON(w, map[string]any{"saved": saved})
 }
@@ -596,6 +731,12 @@ func (a *api) shareTarget(w http.ResponseWriter, r *http.Request) {
 		fail(w, ErrBadMultipart)
 		return
 	}
+	batch, err := a.store.NewUploadBatch("Shared", false)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	defer batch.Abort()
 	for {
 		part, err := mr.NextPart()
 		if errors.Is(err, io.EOF) {
@@ -610,13 +751,20 @@ func (a *api) shareTarget(w http.ResponseWriter, r *http.Request) {
 			part.Close()
 			continue
 		}
-		p, err := a.store.Upload("Shared", name, part)
-		part.Close()
-		if err != nil {
+		if err := batch.Add(name, part); err != nil {
+			part.Close()
 			log.Printf("share target upload: filename=%q: %v", name, err)
 			fail(w, err)
 			return
 		}
+		part.Close()
+	}
+	saved, err := batch.Commit()
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	for _, p := range saved {
 		a.store.Log("upload", p)
 	}
 	http.Redirect(w, r, "/?path=Shared", http.StatusSeeOther)

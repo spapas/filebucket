@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -66,15 +67,16 @@ const (
 )
 
 var (
-	ErrBadPath       = errors.New("bad path")
-	ErrBadMultipart  = errors.New("upload is not multipart/form-data")
-	ErrNotFound      = errors.New("not found")
-	ErrExists        = errors.New("already exists")
-	ErrTooBig        = errors.New("too big")
-	ErrBadType       = errors.New("not a text file")
-	ErrConflict      = errors.New("file changed")
-	ErrReadOnly      = errors.New("read only")
-	ErrShareDisabled = errors.New("sharing disabled")
+	ErrBadPath              = errors.New("bad path")
+	ErrBadMultipart         = errors.New("upload is not multipart/form-data")
+	ErrNotFound             = errors.New("not found")
+	ErrExists               = errors.New("already exists")
+	ErrTooBig               = errors.New("too big")
+	ErrBadType              = errors.New("not a text file")
+	ErrConflict             = errors.New("file changed")
+	ErrReadOnly             = errors.New("read only")
+	ErrShareDisabled        = errors.New("sharing disabled")
+	ErrUnsupportedMediaType = errors.New("content type must be application/json")
 )
 
 // Entry is one row of a directory listing.
@@ -91,6 +93,69 @@ type Store struct {
 	root      string
 	maxUpload int64
 	trashDays int64
+	locks     pathLocks
+}
+
+// pathLocks serializes conflict-sensitive operations on the same path
+// (compare-and-save, rename destination, restore destination, extraction).
+type pathLocks struct {
+	mu sync.Mutex
+	m  map[string]*pathLock
+}
+
+type pathLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
+// lock acquires all keys in sorted order (lower-cased so case-insensitive
+// filesystems and differently-cased spellings share one lock) and returns an
+// unlock function. Duplicate keys are locked once.
+func (p *pathLocks) lock(keys ...string) func() {
+	uniq := make([]string, 0, len(keys))
+	seen := make(map[string]bool, len(keys))
+	for _, k := range keys {
+		k = strings.ToLower(filepath.Clean(k))
+		if k == "" || seen[k] {
+			continue
+		}
+		seen[k] = true
+		uniq = append(uniq, k)
+	}
+	sort.Strings(uniq)
+	locks := make([]*pathLock, 0, len(uniq))
+	for _, k := range uniq {
+		p.mu.Lock()
+		if p.m == nil {
+			p.m = make(map[string]*pathLock)
+		}
+		l := p.m[k]
+		if l == nil {
+			l = &pathLock{}
+			p.m[k] = l
+		}
+		l.refs++
+		p.mu.Unlock()
+		l.mu.Lock()
+		locks = append(locks, l)
+	}
+	return func() {
+		for i := len(locks) - 1; i >= 0; i-- {
+			l := locks[i]
+			l.mu.Unlock()
+			p.mu.Lock()
+			l.refs--
+			if l.refs == 0 {
+				for k, v := range p.m {
+					if v == l {
+						delete(p.m, k)
+						break
+					}
+				}
+			}
+			p.mu.Unlock()
+		}
+	}
 }
 
 func NewStore(root string, maxUpload int64) (*Store, error) {
@@ -99,7 +164,7 @@ func NewStore(root string, maxUpload int64) (*Store, error) {
 		return nil, err
 	}
 	// Canonicalize so symlinked roots still compare correctly in within().
-	if real, err := filepath.EvalSymlinks(abs); err == nil {
+	if real, err := realPath(abs); err == nil {
 		abs = real
 	}
 	return &Store{root: abs, maxUpload: maxUpload, trashDays: defaultTrashDays}, nil
@@ -128,7 +193,7 @@ func (s *Store) resolve(rel string) (string, error) {
 		return "", ErrBadPath
 	}
 	for _, seg := range strings.Split(rel, "/") {
-		if seg == "" || seg == "." || seg == ".." || strings.HasPrefix(seg, hiddenPrefix) {
+		if seg == "" || seg == "." || seg == ".." || hasHiddenName(seg) {
 			return "", ErrBadPath
 		}
 	}
@@ -139,23 +204,103 @@ func (s *Store) resolve(rel string) (string, error) {
 	return full, nil
 }
 
-// ResolveExisting is resolve plus symlink escape check and existence check.
+// hasHiddenName reports whether a path component is an internal .fb- entry.
+// The check is case-insensitive because Windows and default macOS volumes
+// treat .FB-shares.json and .fb-shares.json as the same file.
+func hasHiddenName(name string) bool {
+	return strings.HasPrefix(strings.ToLower(name), hiddenPrefix)
+}
+
+func hasHiddenSegments(rel string) bool {
+	for _, seg := range strings.Split(filepath.ToSlash(rel), "/") {
+		if seg != "" && hasHiddenName(seg) {
+			return true
+		}
+	}
+	return false
+}
+
+// canonicalWithinRoot verifies that a symlink-resolved path stays inside root
+// and does not alias hidden internals through a symlink or case folding.
+func (s *Store) canonicalWithinRoot(real string) error {
+	if !within(s.root, real) {
+		return ErrBadPath
+	}
+	rel, err := filepath.Rel(s.root, real)
+	if err != nil {
+		return ErrBadPath
+	}
+	if rel == "." {
+		return nil
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return ErrBadPath
+	}
+	if hasHiddenSegments(rel) {
+		return ErrBadPath
+	}
+	return nil
+}
+
+// ResolveExisting is resolve plus symlink/junction escape check and existence
+// check.
 func (s *Store) ResolveExisting(rel string) (string, error) {
 	full, err := s.resolve(rel)
 	if err != nil {
 		return "", err
 	}
-	real, err := filepath.EvalSymlinks(full)
+	real, err := realPath(full)
 	if err != nil {
+		return "", err
+	}
+	if err := s.canonicalWithinRoot(real); err != nil {
+		return "", err
+	}
+	if _, err := os.Stat(real); err != nil {
 		if os.IsNotExist(err) {
 			return "", ErrNotFound
 		}
 		return "", err
 	}
-	if !within(s.root, real) {
+	return real, nil
+}
+
+// resolveWrite maps rel to a canonical absolute destination path for a
+// mutation. It rejects hidden components (case-insensitive), a final path
+// component that is a symlink (including dangling), and any existing ancestor
+// whose canonical path leaves the root or aliases hidden internals.
+func (s *Store) resolveWrite(rel string) (string, error) {
+	full, err := s.resolve(rel)
+	if err != nil {
+		return "", err
+	}
+	// A final path component that is a link (symbolic link or Windows
+	// junction/mount point, including a dangling one) is never written
+	// through: the write would land on its target instead of the file named.
+	_, isLink, err := pathLink(full)
+	if err != nil {
+		return "", err
+	}
+	if isLink {
 		return "", ErrBadPath
 	}
+	real, err := realPath(full)
+	if err != nil {
+		return "", err
+	}
+	if err := s.canonicalWithinRoot(real); err != nil {
+		return "", err
+	}
 	return real, nil
+}
+
+// relToRoot converts an absolute path already under root to a slash path.
+func (s *Store) relToRoot(full string) (string, error) {
+	rel, err := filepath.Rel(s.root, full)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", ErrBadPath
+	}
+	return filepath.ToSlash(rel), nil
 }
 
 func within(base, target string) bool {
@@ -209,7 +354,7 @@ func (s *Store) List(rel string) ([]Entry, error) {
 	out := make([]Entry, 0, len(items))
 	for _, it := range items {
 		name := it.Name()
-		if strings.HasPrefix(name, hiddenPrefix) {
+		if hasHiddenName(name) {
 			continue
 		}
 		info, err := it.Info()
@@ -242,7 +387,13 @@ func (s *Store) Mkdir(rel string) error {
 	if rel == "" {
 		return ErrBadPath
 	}
-	full, err := s.resolve(rel)
+	key, err := s.resolve(rel)
+	if err != nil {
+		return err
+	}
+	unlock := s.locks.lock(key)
+	defer unlock()
+	full, err := s.resolveWrite(rel)
 	if err != nil {
 		return err
 	}
@@ -348,7 +499,13 @@ func (s *Store) CreateText(rel string) error {
 	if cat != CatText && cat != CatMarkdown {
 		return ErrBadType
 	}
-	full, err := s.resolve(rel)
+	key, err := s.resolve(rel)
+	if err != nil {
+		return err
+	}
+	unlock := s.locks.lock(key)
+	defer unlock()
+	full, err := s.resolveWrite(rel)
 	if err != nil {
 		return err
 	}
@@ -524,7 +681,13 @@ func (s *Store) Restore(id string) error {
 	if err != nil {
 		return err
 	}
-	target, err := s.resolve(meta.Path)
+	targetKey, err := s.resolve(meta.Path)
+	if err != nil {
+		return err
+	}
+	unlock := s.locks.lock(targetKey, filepath.Join(idDir, trashDataName))
+	defer unlock()
+	target, err := s.resolveWrite(meta.Path)
 	if err != nil {
 		return err
 	}
@@ -532,10 +695,22 @@ func (s *Store) Restore(id string) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(target), dirPerm); err != nil {
+	parent := filepath.Dir(target)
+	if err := os.MkdirAll(parent, dirPerm); err != nil {
+		return err
+	}
+	rel, err := s.relToRoot(target)
+	if err != nil {
+		return err
+	}
+	target, err = s.resolveWrite(rel)
+	if err != nil {
 		return err
 	}
 	if err := os.Rename(filepath.Join(idDir, trashDataName), target); err != nil {
+		if os.IsNotExist(err) {
+			return ErrNotFound
+		}
 		return err
 	}
 	return os.RemoveAll(idDir)
@@ -564,16 +739,28 @@ func (s *Store) Rename(from, to string) error {
 	if from == "" || to == "" {
 		return ErrBadPath
 	}
+	fromKey, err := s.resolve(from)
+	if err != nil {
+		return err
+	}
+	toKey, err := s.resolve(to)
+	if err != nil {
+		return err
+	}
+	unlock := s.locks.lock(fromKey, toKey)
+	defer unlock()
 	src, err := s.ResolveExisting(from)
 	if err != nil {
 		return err
 	}
-	dst, err := s.resolve(to)
+	dst, err := s.resolveWrite(to)
 	if err != nil {
 		return err
 	}
 	if _, err := os.Lstat(dst); err == nil {
 		return ErrExists
+	} else if !os.IsNotExist(err) {
+		return err
 	}
 	return os.Rename(src, dst)
 }
@@ -619,12 +806,21 @@ func (s *Store) SaveText(rel, body string) error {
 
 // SaveTextIf saves only when etag still matches (when etag is non-empty).
 func (s *Store) SaveTextIf(rel, body, etag string) (string, error) {
-	full, err := s.ResolveExisting(rel)
+	key, err := s.resolve(rel)
+	if err != nil {
+		return "", err
+	}
+	unlock := s.locks.lock(key)
+	defer unlock()
+	full, err := s.resolveWrite(rel)
 	if err != nil {
 		return "", err
 	}
 	info, err := os.Stat(full)
 	if err != nil {
+		if os.IsNotExist(err) {
+			return "", ErrNotFound
+		}
 		return "", err
 	}
 	if info.IsDir() {
@@ -761,22 +957,263 @@ func (s *Store) ReadHistory(rel, id string) (string, error) {
 	return string(b), nil
 }
 
+// Upload stores one file in relDir, replacing an existing file of the same
+// name. The data is staged to disk before the destination is touched.
 func (s *Store) Upload(relDir, filename string, r io.Reader) (string, error) {
-	name := sanitizeName(filename)
-	if name == "" {
-		return "", ErrBadPath
-	}
-	dir, err := s.resolve(relDir)
+	batch, err := s.NewUploadBatch(relDir, false)
 	if err != nil {
 		return "", err
 	}
-	if err := os.MkdirAll(dir, dirPerm); err != nil {
+	defer batch.Abort()
+	if err := batch.Add(filename, r); err != nil {
 		return "", err
 	}
-	if err := s.writeAtomic(filepath.Join(dir, name), r); err != nil {
+	saved, err := batch.Commit()
+	if err != nil {
 		return "", err
 	}
-	return path.Join(relDir, name), nil
+	if len(saved) != 1 {
+		return "", ErrBadPath
+	}
+	return saved[0], nil
+}
+
+// UploadDrop stores one file without replacing an existing file: a clash is
+// saved under a unique name such as "file (1).txt".
+func (s *Store) UploadDrop(relDir, filename string, r io.Reader) (string, error) {
+	batch, err := s.NewUploadBatch(relDir, true)
+	if err != nil {
+		return "", err
+	}
+	defer batch.Abort()
+	if err := batch.Add(filename, r); err != nil {
+		return "", err
+	}
+	saved, err := batch.Commit()
+	if err != nil {
+		return "", err
+	}
+	if len(saved) != 1 {
+		return "", ErrBadPath
+	}
+	return saved[0], nil
+}
+
+// canonicalDir validates relDir and returns its canonical absolute path. The
+// directory itself may not exist yet; commit creates it only after every part
+// of a multipart upload has been staged successfully.
+func (s *Store) canonicalDir(relDir string) (string, error) {
+	if _, err := s.resolve(relDir); err != nil {
+		return "", err
+	}
+	probeRel := path.Join(relDir, "x")
+	probe, err := s.resolveWrite(probeRel)
+	if err != nil {
+		return "", err
+	}
+	dir := filepath.Dir(probe)
+	if err := s.canonicalWithinRoot(dir); err != nil {
+		return "", err
+	}
+	if info, err := os.Stat(dir); err == nil {
+		if !info.IsDir() {
+			return "", ErrBadPath
+		}
+	} else if !os.IsNotExist(err) {
+		return "", err
+	}
+	return dir, nil
+}
+
+// UploadBatch stages multipart files in a hidden temp directory inside the
+// root and only moves them into place once the whole request was parsed, so a
+// failed or oversized request cannot leave partially saved files behind.
+type UploadBatch struct {
+	s         *Store
+	relDir    string
+	dir       string
+	noReplace bool
+	stage     string
+	entries   []stagedUpload
+}
+
+type stagedUpload struct {
+	tmp  string
+	name string
+}
+
+func (s *Store) NewUploadBatch(relDir string, noReplace bool) (*UploadBatch, error) {
+	dir, err := s.canonicalDir(relDir)
+	if err != nil {
+		return nil, err
+	}
+	stage, err := os.MkdirTemp(s.root, tmpPrefix+"stage-*")
+	if err != nil {
+		return nil, err
+	}
+	return &UploadBatch{s: s, relDir: relDir, dir: dir, noReplace: noReplace, stage: stage}, nil
+}
+
+// Add streams one part to the staging directory. Nothing is committed yet.
+func (b *UploadBatch) Add(filename string, r io.Reader) error {
+	name := sanitizeName(filename)
+	if name == "" {
+		return ErrBadPath
+	}
+	if b.stage == "" {
+		return ErrBadPath
+	}
+	tmp, err := os.CreateTemp(b.stage, "part-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, err := io.Copy(tmp, r); err != nil {
+		tmp.Close()
+		os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Chmod(filePerm); err != nil {
+		tmp.Close()
+		os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpName)
+		return err
+	}
+	b.entries = append(b.entries, stagedUpload{tmp: tmpName, name: name})
+	return nil
+}
+
+// Abort discards all staged files. Safe to call more than once.
+func (b *UploadBatch) Abort() {
+	if b.stage != "" {
+		os.RemoveAll(b.stage)
+		b.stage = ""
+	}
+}
+
+// Commit moves every staged file into the destination directory and returns
+// its root-relative path. Drop batches never replace existing files.
+func (b *UploadBatch) Commit() ([]string, error) {
+	if b.stage == "" {
+		return nil, ErrBadPath
+	}
+	defer b.Abort()
+	if len(b.entries) == 0 {
+		return []string{}, nil
+	}
+	if err := os.MkdirAll(b.dir, dirPerm); err != nil {
+		return nil, err
+	}
+	// Re-validate after creating the directory in case a component was
+	// swapped for a symlink in the meantime.
+	dir, err := b.s.canonicalDir(b.relDir)
+	if err != nil {
+		return nil, err
+	}
+	b.dir = dir
+	if err := b.s.canonicalWithinRoot(b.dir); err != nil {
+		return nil, err
+	}
+	saved := make([]string, 0, len(b.entries))
+	for _, ent := range b.entries {
+		var dest string
+		var err error
+		if b.noReplace {
+			dest, err = b.commitUnique(ent.tmp, ent.name)
+		} else {
+			dest, err = b.commitReplace(ent.tmp, ent.name)
+		}
+		if err != nil {
+			return saved, err
+		}
+		rel, err := b.s.relToRoot(dest)
+		if err != nil {
+			return saved, err
+		}
+		saved = append(saved, rel)
+	}
+	return saved, nil
+}
+
+func (b *UploadBatch) commitReplace(tmp, name string) (string, error) {
+	rel := path.Join(b.relDir, name)
+	dest, err := b.s.resolveWrite(rel)
+	if err != nil {
+		return "", err
+	}
+	unlock := b.s.locks.lock(dest)
+	defer unlock()
+	// Re-check immediately before the rename.
+	dest, err = b.s.resolveWrite(rel)
+	if err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmp, dest); err != nil {
+		return "", err
+	}
+	return dest, nil
+}
+
+func (b *UploadBatch) commitUnique(tmp, name string) (string, error) {
+	ext := path.Ext(name)
+	stem := strings.TrimSuffix(name, ext)
+	for i := 0; i < 1000; i++ {
+		cand := name
+		if i > 0 {
+			cand = fmt.Sprintf("%s (%d)%s", stem, i, ext)
+		}
+		rel := path.Join(b.relDir, cand)
+		dest, err := b.s.resolveWrite(rel)
+		if err != nil {
+			return "", err
+		}
+		unlock := b.s.locks.lock(dest)
+		dest, err = b.s.resolveWrite(rel)
+		if err != nil {
+			unlock()
+			return "", err
+		}
+		err = commitExclusive(tmp, dest)
+		unlock()
+		if errors.Is(err, ErrExists) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		return dest, nil
+	}
+	return "", ErrExists
+}
+
+// commitExclusive moves tmp to dst only if dst does not already exist. A hard
+// link is atomic and no-replace; filesystems without links fall back to an
+// exclusive placeholder that is then replaced by our own rename.
+func commitExclusive(tmp, dst string) error {
+	if err := os.Link(tmp, dst); err == nil {
+		return os.Remove(tmp)
+	} else if os.IsExist(err) {
+		return ErrExists
+	}
+	f, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, filePerm)
+	if err != nil {
+		if os.IsExist(err) {
+			return ErrExists
+		}
+		return err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(dst)
+		return err
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		os.Remove(dst)
+		return err
+	}
+	return nil
 }
 
 // writeAtomic writes via temp file + rename so readers never see a partial file.
@@ -804,7 +1241,7 @@ func (s *Store) writeAtomic(full string, r io.Reader) error {
 func sanitizeName(name string) string {
 	name = strings.ReplaceAll(name, "\\", "/")
 	name = strings.TrimSpace(path.Base(name))
-	if name == "" || name == "." || name == ".." || name == "/" || strings.HasPrefix(name, hiddenPrefix) || strings.ContainsRune(name, 0) {
+	if name == "" || name == "." || name == ".." || name == "/" || hasHiddenName(name) || strings.ContainsRune(name, 0) {
 		return ""
 	}
 	return name

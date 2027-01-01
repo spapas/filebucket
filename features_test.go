@@ -136,8 +136,8 @@ func TestHistoryHandlers(t *testing.T) {
 		t.Fatalf("history API = %d %s err=%v", rec.Code, rec.Body, err)
 	}
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("POST", "/api/history/restore",
-		strings.NewReader(`{"path":"doc.md","id":"`+entries[0].ID+`"}`)))
+	h.ServeHTTP(rec, jsonReq("POST", "/api/history/restore",
+		`{"path":"doc.md","id":"`+entries[0].ID+`"}`))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("restore history = %d %s", rec.Code, rec.Body)
 	}
@@ -152,8 +152,8 @@ func TestHistoryHandlers(t *testing.T) {
 		t.Fatalf("restore response = %+v, %v", out, err)
 	}
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("POST", "/api/history/restore",
-		strings.NewReader(`{"path":"doc.md","id":"999"}`)))
+	h.ServeHTTP(rec, jsonReq("POST", "/api/history/restore",
+		`{"path":"doc.md","id":"999"}`))
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("missing snapshot = %d, want 404", rec.Code)
 	}
@@ -204,7 +204,7 @@ func TestExtractHandler(t *testing.T) {
 	z := makeZipBytes(t, map[string]string{"x.txt": "hello"})
 	os.WriteFile(filepath.Join(st.Root(), "pack.zip"), z, 0o644)
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("POST", "/api/extract", strings.NewReader(`{"path":"pack.zip"}`)))
+	h.ServeHTTP(rec, jsonReq("POST", "/api/extract", `{"path":"pack.zip"}`))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("extract handler = %d %s", rec.Code, rec.Body)
 	}
@@ -212,7 +212,7 @@ func TestExtractHandler(t *testing.T) {
 		t.Fatalf("extracted file = %q, %v", b, err)
 	}
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("POST", "/api/extract", strings.NewReader(`{"path":"pack.zip"}`)))
+	h.ServeHTTP(rec, jsonReq("POST", "/api/extract", `{"path":"pack.zip"}`))
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("extract conflict = %d, want 409", rec.Code)
 	}
@@ -224,8 +224,8 @@ func TestShareDropPasswordTTLAndRevoke(t *testing.T) {
 	os.WriteFile(filepath.Join(st.Root(), "docs", "visible.txt"), []byte("hidden from drop"), 0o644)
 	h := newShareRouter(t, st)
 
-	req := httptest.NewRequest("POST", "http://files.test/api/share",
-		strings.NewReader(`{"path":"docs","drop":true,"ttlHours":2,"password":"pw"}`))
+	req := jsonReq("POST", "http://files.test/api/share",
+		`{"path":"docs","drop":true,"ttlHours":2,"password":"pw"}`)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -298,7 +298,7 @@ func TestShareDropPasswordTTLAndRevoke(t *testing.T) {
 		t.Fatalf("shares list = %d %s err=%v", rec.Code, rec.Body, err)
 	}
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("POST", "/api/shares/revoke", strings.NewReader(`{"id":"`+created.ID+`"}`)))
+	h.ServeHTTP(rec, jsonReq("POST", "/api/shares/revoke", `{"id":"`+created.ID+`"}`))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("revoke = %d", rec.Code)
 	}
@@ -310,7 +310,7 @@ func TestShareDropPasswordTTLAndRevoke(t *testing.T) {
 		t.Fatalf("revoked token = %d, want 404", rec.Code)
 	}
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("POST", "/api/shares/revoke", strings.NewReader(`{"id":"`+created.ID+`"}`)))
+	h.ServeHTTP(rec, jsonReq("POST", "/api/shares/revoke", `{"id":"`+created.ID+`"}`))
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("revoke twice = %d, want 404", rec.Code)
 	}
@@ -341,8 +341,8 @@ func TestReadOnlyBlocksDropUpload(t *testing.T) {
 		ShareTTL:    time.Hour,
 	})
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("POST", "http://files.test/api/share",
-		strings.NewReader(`{"path":"drop","drop":true}`)))
+	h.ServeHTTP(rec, jsonReq("POST", "http://files.test/api/share",
+		`{"path":"drop","drop":true}`))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("drop create = %d %s", rec.Code, rec.Body)
 	}
@@ -415,12 +415,12 @@ func TestShareTargetUpload(t *testing.T) {
 func TestActivityLog(t *testing.T) {
 	st, h := newTestServer(t)
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("POST", "/api/newfile", strings.NewReader(`{"path":"note.md"}`)))
+	h.ServeHTTP(rec, jsonReq("POST", "/api/newfile", `{"path":"note.md"}`))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("newfile = %d", rec.Code)
 	}
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest("POST", "/api/delete", strings.NewReader(`{"path":"note.md"}`)))
+	h.ServeHTTP(rec, jsonReq("POST", "/api/delete", `{"path":"note.md"}`))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("delete = %d", rec.Code)
 	}
