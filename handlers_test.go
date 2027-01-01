@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -342,6 +343,30 @@ func TestUploadTooLargeReturns413(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("status = %d, want 413", rec.Code)
+	}
+}
+
+func TestUploadAcceptsTrailingSlashDir(t *testing.T) {
+	st, h := newTestServer(t)
+	if err := os.MkdirAll(filepath.Join(st.Root(), "ebooks", "books", "Winslow, Don"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for i, dir := range []string{"ebooks/books/Winslow, Don/", "ebooks/books/Winslow, Don///", "/ebooks/books/Winslow, Don/"} {
+		body := &bytes.Buffer{}
+		mw := multipart.NewWriter(body)
+		fw, _ := mw.CreateFormFile("file", fmt.Sprintf("book%d.epub", i))
+		fw.Write([]byte("hello"))
+		mw.Close()
+		req := httptest.NewRequest("POST", "/api/upload?path="+url.QueryEscape(dir), body)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("dir %q: status = %d %s, want 200", dir, rec.Code, rec.Body)
+		}
+		if _, err := os.Stat(filepath.Join(st.Root(), "ebooks", "books", "Winslow, Don", fmt.Sprintf("book%d.epub", i))); err != nil {
+			t.Fatalf("dir %q: file missing: %v", dir, err)
+		}
 	}
 }
 

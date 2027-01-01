@@ -115,9 +115,12 @@ func (s *Store) SetTrashDays(days int64) {
 }
 
 // resolve maps a slash-separated relative path to an absolute path inside root.
-// Empty rel is the root. Rejects absolute paths, backslashes and any "..".
+// Empty rel is the root. Leading and trailing slashes are ignored; a trailing
+// slash is how some clients spell a directory. Rejects absolute paths,
+// backslashes, empty segments and any "..".
 func (s *Store) resolve(rel string) (string, error) {
 	rel = strings.TrimPrefix(rel, "/")
+	rel = strings.TrimRight(rel, "/")
 	if rel == "" {
 		return s.root, nil
 	}

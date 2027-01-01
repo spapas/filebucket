@@ -442,9 +442,13 @@ const fileURL = (p, dl) => "/files?path=" + encodeURIComponent(p) + (dl ? "&down
 const zipURL = (paths) => "/api/zip?" + paths.map((p) => "path=" + encodeURIComponent(p)).join("&");
 const folderURL = (p) => p ? "/?path=" + encodeURIComponent(p) : "/";
 
+// normPath drops leading and trailing slashes so a folder path spelled with a
+// trailing slash still matches the paths returned by the server.
+const normPath = (p) => String(p || "").replace(/^\/+|\/+$/g, "");
+
 function pathFromURL() {
   const raw = new URLSearchParams(location.search).get("path") || "";
-  return raw.replace(/^\/+|\/+$/g, "");
+  return normPath(raw);
 }
 
 function syncURL(path, push) {
@@ -487,6 +491,7 @@ function setTheme(theme, persist) {
 
 async function load(path, push = false) {
   const seq = ++state.loadSeq;
+  path = normPath(path);
   if (push && path === state.path && !state.trashView && !state.search) push = false;
   state.path = path;
   state.search = "";
@@ -917,7 +922,7 @@ async function uploadItems(items) {
   flash(t("uploadProgress", { n: 0 }));
   try {
     for (const [dir, group] of groups) {
-      const target = join(state.path, dir);
+      const target = normPath(join(state.path, dir));
       await uploadGroup(target, group, (loaded) => {
         const pct = Math.min(100, Math.round((doneBytes + loaded) / totalBytes * 100));
         flash(t("uploadProgress", { n: pct }));
