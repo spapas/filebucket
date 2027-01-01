@@ -243,11 +243,13 @@ func (s *Store) mkdirValidated(full string) error {
 	return os.MkdirAll(safe, dirPerm)
 }
 
-// zipToTemp writes the complete archive to a hidden temp file inside root.
-// Every preparation or read error is returned before any response bytes are
-// sent, so clients never receive a truncated 200 response.
+// zipToTemp writes the complete archive to a hidden temp file in the system
+// scratch directory (os.TempDir / TMPDIR), never inside the served data root:
+// downloads must work when that volume is mounted read-only. Every preparation
+// or read error is returned before any response bytes are sent, so clients
+// never receive a truncated 200 response.
 func (s *Store) zipToTemp(items []zipItem) (string, int64, error) {
-	tmp, err := os.CreateTemp(s.root, tmpPrefix+"zip-*")
+	tmp, err := os.CreateTemp("", tmpPrefix+"zip-*")
 	if err != nil {
 		return "", 0, err
 	}

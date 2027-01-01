@@ -1006,17 +1006,18 @@ func (s *Store) UploadDrop(relDir, filename string, r io.Reader) (string, error)
 
 // canonicalDir validates relDir and returns its canonical absolute path. The
 // directory itself may not exist yet; commit creates it only after every part
-// of a multipart upload has been staged successfully.
+// of a multipart upload has been staged successfully. Only the directory path
+// is resolved and validated: a link named like some probe file inside it must
+// not block uploads into that directory.
 func (s *Store) canonicalDir(relDir string) (string, error) {
-	if _, err := s.resolve(relDir); err != nil {
-		return "", err
-	}
-	probeRel := path.Join(relDir, "x")
-	probe, err := s.resolveWrite(probeRel)
+	full, err := s.resolve(relDir)
 	if err != nil {
 		return "", err
 	}
-	dir := filepath.Dir(probe)
+	dir, err := realPath(full)
+	if err != nil {
+		return "", err
+	}
 	if err := s.canonicalWithinRoot(dir); err != nil {
 		return "", err
 	}
@@ -1143,6 +1144,13 @@ func (b *UploadBatch) Commit() ([]string, error) {
 	return saved, nil
 }
 
+// renameFile and linkFile are variables so tests can simulate a destination
+// directory that lives on a different filesystem.
+var (
+	renameFile = os.Rename
+	linkFile   = os.Link
+)
+
 func (b *UploadBatch) commitReplace(tmp, name string) (string, error) {
 	rel := path.Join(b.relDir, name)
 	dest, err := b.s.resolveWrite(rel)
@@ -1156,8 +1164,18 @@ func (b *UploadBatch) commitReplace(tmp, name string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := os.Rename(tmp, dest); err != nil {
-		return "", err
+	if err := renameFile(tmp, dest); err != nil {
+		// Staging lives under the root, which may be a different filesystem
+		// than a mounted destination directory (EXDEV). Copy into a hidden
+		// temp file beside the destination first, then rename locally.
+		local, cerr := copyBeside(tmp, filepath.Dir(dest))
+		if cerr != nil {
+			return "", err
+		}
+		defer os.Remove(local)
+		if rerr := renameFile(local, dest); rerr != nil {
+			return "", rerr
+		}
 	}
 	return dest, nil
 }
@@ -1196,9 +1214,11 @@ func (b *UploadBatch) commitUnique(tmp, name string) (string, error) {
 
 // commitExclusive moves tmp to dst only if dst does not already exist. A hard
 // link is atomic and no-replace; filesystems without links fall back to an
-// exclusive placeholder that is then replaced by our own rename.
+// exclusive placeholder that is then replaced by our own rename. When tmp and
+// dst live on different filesystems (EXDEV) the data is first copied to a
+// hidden temp file beside dst so the placement itself stays local.
 func commitExclusive(tmp, dst string) error {
-	if err := os.Link(tmp, dst); err == nil {
+	if err := linkFile(tmp, dst); err == nil {
 		return os.Remove(tmp)
 	} else if os.IsExist(err) {
 		return ErrExists
@@ -1214,11 +1234,49 @@ func commitExclusive(tmp, dst string) error {
 		os.Remove(dst)
 		return err
 	}
-	if err := os.Rename(tmp, dst); err != nil {
-		os.Remove(dst)
-		return err
+	if err := renameFile(tmp, dst); err != nil {
+		local, cerr := copyBeside(tmp, filepath.Dir(dst))
+		if cerr != nil {
+			os.Remove(dst)
+			return err
+		}
+		defer os.Remove(local)
+		if rerr := renameFile(local, dst); rerr != nil {
+			os.Remove(dst)
+			return rerr
+		}
 	}
 	return nil
+}
+
+// copyBeside copies src into a hidden temp file in dir (same filesystem as
+// dir) and returns its path. The caller owns the temp file.
+func copyBeside(src, dir string) (string, error) {
+	in, err := os.Open(src)
+	if err != nil {
+		return "", err
+	}
+	defer in.Close()
+	out, err := os.CreateTemp(dir, tmpPrefix+"*")
+	if err != nil {
+		return "", err
+	}
+	name := out.Name()
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		os.Remove(name)
+		return "", err
+	}
+	if err := out.Chmod(filePerm); err != nil {
+		out.Close()
+		os.Remove(name)
+		return "", err
+	}
+	if err := out.Close(); err != nil {
+		os.Remove(name)
+		return "", err
+	}
+	return name, nil
 }
 
 // writeAtomic writes via temp file + rename so readers never see a partial file.

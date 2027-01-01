@@ -23,7 +23,8 @@ database, no auth. Put Cloudflare in front for access control.
 - Soft delete to a trash folder with restore, permanent delete and empty
   trash.
 - Download a folder or selected items as a ZIP archive (built to a temp file
-  with Content-Length so errors surface before the download starts).
+  in the system scratch dir with Content-Length so errors surface before the
+  download starts and read-only bucket volumes still work).
 - Edit `.txt` and `.md` in the browser; markdown preview rendered server-side.
   Saves detect concurrent changes and unsaved drafts are kept locally.
 - Open `.html`, images, PDF, audio and video in a new tab. HTML runs in a CSP
@@ -220,6 +221,9 @@ Measured on Docker Desktop (Windows), idle after start:
   cannot alias the share registry on Windows or default macOS volumes.
 - Drop-box uploads never overwrite: a name clash is saved as `file (1).ext`.
   A failed multipart request commits no files (parts are staged first).
+  Upload commits copy to a hidden temp file beside the destination when the
+  staging directory and destination are on different filesystems (mounted
+  sub-volumes).
 - Share tokens are redacted from request logs (`/s/[redacted]`).
 
 ## Tests
