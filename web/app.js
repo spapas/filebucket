@@ -354,7 +354,7 @@ async function moveSelected() {
   state.selected.clear();
   const removed = removeFromFolder(folder, moves.map((m) => m.from));
   await withBusy($("#moveSel"), async () => {
-    state.pendingMuts++;
+    mutBegin();
     let failedAt = moves.length;
     for (let i = 0; i < moves.length; i++) {
       const { from, to } = moves[i];
@@ -379,7 +379,7 @@ async function moveSelected() {
       putBackInFolder(folder, removed.filter((e) => remaining.has(e.path)));
       if (stillInFolder(folder)) applySelection();
     }
-    state.pendingMuts--;
+    mutEnd();
   });
   if (stillInFolder(folder)) updateControls();
 }
@@ -678,10 +678,15 @@ async function load(path, push = false) {
     clearListing();
   }
   updateControls();
-  const mutAtStart = state.mutSeq;
   const done = busy.start({ dim: !cached, block: !cached });
   let entries;
+  let mutAtStart = 0;
   try {
+    // Wait out an optimistic mutation still awaiting the server: fetching now
+    // would return pre-mutation state and flicker the listing back.
+    await waitForMuts();
+    if (seq !== state.loadSeq) return;
+    mutAtStart = state.mutSeq;
     entries = await api("/api/list?path=" + encodeURIComponent(path));
   } catch (e) {
     if (seq === state.loadSeq) flashErr(e);
@@ -689,8 +694,8 @@ async function load(path, push = false) {
   } finally {
     done();
   }
-  // Drop a listing that started before an optimistic change: repainting it
-  // would momentarily show state the user already changed.
+  // Drop a listing that started before an optimistic change or a mutation
+  // settlement: repainting it would momentarily show state the user changed.
   if (seq !== state.loadSeq || mutAtStart !== state.mutSeq) return;
   cacheFolder(path, entries);
   applyEntries(entries);
@@ -963,6 +968,49 @@ function putBackInFolder(folder, entries) {
   setFolderEntries(folder, [...cur, ...extra]);
 }
 
+// destinationTaken reports whether the folder listing already has an entry at
+// the target path. Renaming onto it is rejected by the server, so there is
+// nothing to show optimistically: the action waits for the server reply.
+function destinationTaken(folder, to) {
+  if (parent(to) !== folder) return false;
+  const view = folderView(folder);
+  return !!view && view.entries.some((e) => e.path === to);
+}
+
+// ---- mutation bookkeeping ------------------------------------------------
+
+// pendingMuts counts optimistic changes still awaiting the server. A fetch that
+// would race one waits until they settle (waitForMuts), and every settlement
+// bumps mutSeq so a fetch that began earlier is discarded; the current view is
+// then reconciled against the server so the optimistic guess never sticks.
+let mutWaiters = [];
+
+function mutBegin() {
+  state.pendingMuts++;
+}
+
+function mutEnd() {
+  state.mutSeq++;
+  state.pendingMuts = Math.max(0, state.pendingMuts - 1);
+  if (state.pendingMuts === 0) {
+    const waiters = mutWaiters;
+    mutWaiters = [];
+    for (const w of waiters) w();
+    reconcileView();
+  }
+}
+
+function waitForMuts() {
+  if (state.pendingMuts <= 0) return Promise.resolve();
+  return new Promise((resolve) => mutWaiters.push(resolve));
+}
+
+function reconcileView() {
+  if (state.editing) return;
+  if (state.trashView) reconcileTrash();
+  else if (!state.search) refreshCurrent();
+}
+
 function sortTrash(items) {
   return [...items].sort((a, b) => b.deleted - a.deleted);
 }
@@ -987,30 +1035,36 @@ async function renameEntry(path, name, el) {
   if (to === from) return;
   const folder = state.path;
   const entry = state.entries.find((e) => e.path === from);
-  const optimistic = !!entry && !state.trashView && !state.search && state.path === folder;
+  const optimistic = !!entry && !state.trashView && !state.search && state.path === folder && !destinationTaken(folder, to);
   const wasSelected = state.selected.has(from);
+  let renamed = null;
+  let ok = false;
   await withBusy(el, async () => {
-    state.pendingMuts++;
-    if (optimistic) {
-      const renamed = { ...entry, name: trimmed, path: to };
-      if (wasSelected) {
-        state.selected.delete(from);
-        state.selected.add(to);
-      }
-      setFolderEntries(folder, state.entries.map((e) => (e.path === from ? renamed : e)));
-    }
+    mutBegin();
     try {
+      if (optimistic) {
+        renamed = { ...entry, name: trimmed, path: to };
+        if (wasSelected) {
+          state.selected.delete(from);
+          state.selected.add(to);
+        }
+        // Match by identity: another entry may already sit at the target path.
+        setFolderEntries(folder, state.entries.map((e) => (e === entry ? renamed : e)));
+      }
       await api("/api/rename", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ from, to }),
       });
+      ok = true;
       if (parent(to) !== folder) invalidateFolder(parent(to));
+      if (!optimistic) invalidateFolder(folder);
     } catch (e) {
-      if (optimistic) {
+      if (renamed) {
         const view = folderView(folder);
         if (view) {
-          const back = view.entries.map((e) => (e.path === to ? entry : e));
+          // Revert only this operation's entry, never a pre-existing sibling.
+          const back = view.entries.map((e) => (e === renamed ? entry : e));
           if (wasSelected) {
             state.selected.delete(to);
             state.selected.add(from);
@@ -1020,9 +1074,12 @@ async function renameEntry(path, name, el) {
       }
       flashErr(e);
     } finally {
-      state.pendingMuts--;
+      mutEnd();
     }
   });
+  // A non-optimistic rename (known destination collision) relies on the
+  // server reply: refresh the folder if it was accepted after all.
+  if (ok && !optimistic && stillInFolder(folder)) await load(folder);
 }
 
 async function deleteEntry(path, el) {
@@ -1037,7 +1094,7 @@ async function deleteEntry(path, el) {
     removed = removeFromFolder(folder, [path]);
   }
   await withBusy(el, async () => {
-    state.pendingMuts++;
+    mutBegin();
     try {
       await api("/api/delete", {
         method: "POST",
@@ -1054,7 +1111,7 @@ async function deleteEntry(path, el) {
       }
       flashErr(e);
     } finally {
-      state.pendingMuts--;
+      mutEnd();
     }
   });
 }
@@ -1114,10 +1171,15 @@ async function showTrash() {
     clearListing();
   }
   updateControls();
-  const mutAtStart = state.mutSeq;
   const done = busy.start({ dim: !state.trashCache, block: !state.trashCache });
   let items;
+  let mutAtStart = 0;
   try {
+    // Never race a pending restore/purge/empty: wait for it to settle so the
+    // fetched trash list already reflects it.
+    await waitForMuts();
+    if (seq !== state.trashSeq) return;
+    mutAtStart = state.mutSeq;
     items = await api("/api/trash");
   } catch (e) {
     if (seq === state.trashSeq) flashErr(e);
@@ -1135,11 +1197,34 @@ async function showTrash() {
   renderTrash(items);
 }
 
+// reconcileTrash refreshes the trash list in the background after an optimistic
+// mutation settled, so a server rejection or a concurrent change is picked up
+// even though the periodic refresh skips the trash view.
+async function reconcileTrash() {
+  if (!state.trashView) return;
+  const seq = state.trashSeq;
+  const mutAtStart = state.mutSeq;
+  let items;
+  try {
+    items = await api("/api/trash");
+  } catch (_) {
+    return;
+  }
+  if (seq !== state.trashSeq || !state.trashView || state.pendingMuts > 0 || mutAtStart !== state.mutSeq) return;
+  state.trashCache = items;
+  if (trashSig(items) === state.trashSig) {
+    state.trashItems = items;
+    updateControls();
+    return;
+  }
+  renderTrash(items);
+}
+
 async function restoreEntry(id, el) {
   await withBusy(el, async () => {
     const list = state.trashView ? state.trashItems : (state.trashCache || []);
     const item = list.find((x) => x.id === id);
-    state.pendingMuts++;
+    mutBegin();
     if (item) setTrashItems(list.filter((x) => x.id !== id));
     try {
       await api("/api/restore", {
@@ -1157,7 +1242,7 @@ async function restoreEntry(id, el) {
       }
       flashErr(e);
     } finally {
-      state.pendingMuts--;
+      mutEnd();
     }
   });
 }
@@ -1167,7 +1252,7 @@ async function purgeEntry(id, path, el) {
   await withBusy(el, async () => {
     const list = state.trashView ? state.trashItems : (state.trashCache || []);
     const item = list.find((x) => x.id === id);
-    state.pendingMuts++;
+    mutBegin();
     if (item) setTrashItems(list.filter((x) => x.id !== id));
     try {
       await api("/api/trash/purge", {
@@ -1182,7 +1267,7 @@ async function purgeEntry(id, path, el) {
       }
       flashErr(e);
     } finally {
-      state.pendingMuts--;
+      mutEnd();
     }
   });
 }
@@ -1191,7 +1276,7 @@ async function emptyTrash() {
   if (!await askConfirm(t("emptyTrash"), t("emptyTrashConfirm"), { danger: true })) return;
   const before = state.trashCache || (state.trashView ? state.trashItems : []);
   await withBusy($("#emptyTrash"), async () => {
-    state.pendingMuts++;
+    mutBegin();
     if (before.length) setTrashItems([]);
     try {
       await api("/api/trash/empty", { method: "POST" });
@@ -1199,7 +1284,7 @@ async function emptyTrash() {
       if (before.length) setTrashItems(sortTrash(before));
       flashErr(e);
     } finally {
-      state.pendingMuts--;
+      mutEnd();
     }
   });
 }
@@ -1738,41 +1823,49 @@ async function onMoveDrop(ev) {
   if (to === from) return;
   const folder = state.path;
   const entry = state.entries.find((e) => e.path === from);
-  const optimistic = !!entry && !state.trashView && !state.search && state.path === folder;
   const inPlace = parent(to) === folder;
+  const optimistic = !!entry && !state.trashView && !state.search && state.path === folder &&
+    !(inPlace && destinationTaken(folder, to));
   let removed = null;
   let renamed = null;
-  if (optimistic) {
-    if (inPlace) {
-      renamed = { ...entry, name: baseName(to), path: to };
-      setFolderEntries(folder, state.entries.map((e) => (e.path === from ? renamed : e)));
-    } else {
-      removed = removeFromFolder(folder, [from]);
-    }
-  }
+  let ok = false;
   await withBusy(null, async () => {
-    state.pendingMuts++;
+    mutBegin();
     try {
+      if (optimistic) {
+        if (inPlace) {
+          renamed = { ...entry, name: baseName(to), path: to };
+          // Identity match: never touch another entry that happens to share the
+          // target path when a rename collides.
+          setFolderEntries(folder, state.entries.map((e) => (e === entry ? renamed : e)));
+        } else {
+          removed = removeFromFolder(folder, [from]);
+        }
+      }
       await api("/api/rename", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ from, to }),
       });
+      ok = true;
       if (!inPlace) invalidateFolder(parent(to));
+      if (!optimistic) invalidateFolder(folder);
     } catch (e) {
       if (renamed) {
         const view = folderView(folder);
         if (view) {
-          setFolderEntries(folder, view.entries.map((x) => (x.path === to ? entry : x)));
+          // Revert only this operation's entry, keeping any existing sibling.
+          setFolderEntries(folder, view.entries.map((x) => (x === renamed ? entry : x)));
         }
       } else if (removed) {
         putBackInFolder(folder, removed);
       }
       flashErr(e);
     } finally {
-      state.pendingMuts--;
+      mutEnd();
     }
   });
+  if (ok && !optimistic && inPlace && stillInFolder(folder)) await load(folder);
 }
 
 function onMoveStart(ev) {
@@ -1873,7 +1966,7 @@ $("#delSel").onclick = async () => {
   state.selected.clear();
   const removed = removeFromFolder(folder, paths);
   await withBusy($("#delSel"), async () => {
-    state.pendingMuts++;
+    mutBegin();
     let failedAt = paths.length;
     for (let i = 0; i < paths.length; i++) {
       try {
@@ -1899,7 +1992,7 @@ $("#delSel").onclick = async () => {
     } else if (stillInFolder(folder)) {
       flash(t("movedToTrash"));
     }
-    state.pendingMuts--;
+    mutEnd();
   });
 };
 $("#clearSel").onclick = () => {
