@@ -34,10 +34,13 @@ func pathLink(p string) (target string, isLink bool, err error) {
 	return "", false, nil
 }
 
-// realPath resolves every symbolic link or reparse point along p. Missing
-// trailing components are kept lexically, so the deepest existing ancestor is
-// canonicalized and the rest is appended unchanged. This is the canonical form
-// used by all root containment checks.
+// realPath resolves every symbolic link or reparse point along p. Components
+// are walked left to right and ".." is applied to the already-resolved path,
+// so a ".." after a link pops the physical target directory (matching the OS
+// and filepath.EvalSymlinks) rather than being collapsed lexically first.
+// Missing trailing components are kept lexically, so the deepest existing
+// ancestor is canonicalized and the rest is appended unchanged. This is the
+// canonical form used by all root containment checks.
 func realPath(p string) (string, error) {
 	return realPathDepth(p, 0)
 }
@@ -48,20 +51,22 @@ func realPathDepth(p string, depth int) (string, error) {
 	if depth > maxLinkDepth {
 		return "", ErrBadPath
 	}
-	p = filepath.Clean(p)
 	vol := filepath.VolumeName(p)
 	rest := p[len(vol):]
 	resolved := vol
 	if strings.HasPrefix(rest, string(filepath.Separator)) || strings.HasPrefix(rest, "/") {
 		resolved = vol + string(filepath.Separator)
-		if vol == "" && runtime.GOOS != "windows" {
-			resolved = string(filepath.Separator)
-		}
 	}
-	for _, comp := range strings.FieldsFunc(rest, func(r rune) bool {
+	comps := strings.FieldsFunc(rest, func(r rune) bool {
 		return r == '/' || r == filepath.Separator
-	}) {
-		if comp == "" || comp == "." {
+	})
+	for i, comp := range comps {
+		switch comp {
+		case "", ".":
+			continue
+		case "..":
+			// Applied to the physically resolved path.
+			resolved = filepath.Dir(resolved)
 			continue
 		}
 		resolved = filepath.Join(resolved, comp)
@@ -76,13 +81,22 @@ func realPathDepth(p string, depth int) (string, error) {
 			return "", ErrBadPath
 		}
 		if !filepath.IsAbs(target) {
-			target = filepath.Join(filepath.Dir(resolved), target)
+			// Join without lexical cleaning: a ".." in the link target must
+			// be applied to the resolved parent, not collapsed away.
+			target = filepath.Dir(resolved) + string(filepath.Separator) + target
 		}
 		next, err := realPathDepth(target, depth+1)
 		if err != nil {
 			return "", err
 		}
 		resolved = next
+		// Carry the remaining components onto the resolved link target and
+		// resolve those too, so ".." after the link still applies physically.
+		// The remainder is appended as raw components (never cleaned here).
+		if i+1 < len(comps) {
+			remainder := strings.Join(comps[i+1:], string(filepath.Separator))
+			return realPathDepth(resolved+string(filepath.Separator)+remainder, depth+1)
+		}
 	}
 	return resolved, nil
 }

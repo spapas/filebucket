@@ -144,7 +144,11 @@ sudo chown -R 65532:65532 ./data
 docker compose up -d --build
 ```
 
-`FROM scratch`, static binary, no shell, runs as uid 65532.
+`FROM scratch`, static binary, no shell, runs as uid 65532. The image
+contains a writable `/tmp` owned by that uid and sets `TMPDIR=/tmp`; ZIP
+downloads are built there (never in `BUCKET_ROOT`), so the bucket volume can
+be mounted read-only. When running the binary outside Docker, set `TMPDIR`
+(or rely on the OS default scratch dir) to a writable location.
 
 ## Deploy (home server + Cloudflare)
 
