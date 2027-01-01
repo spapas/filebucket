@@ -232,8 +232,10 @@ Measured on Docker Desktop (Windows), idle after start:
   destination when the staging directory and destination are on different
   filesystems (mounted sub-volumes). If the destination directory is renamed
   while an upload is in progress the staging directory moves with it: Abort
-  and error paths still remove it by its unique hidden name, and Commit fails
-  cleanly (409) instead of recreating the old path.
+  and error paths still remove it by its unique hidden name (also when the
+  destination was deleted to the trash, so a later restore brings back no
+  staging debris), and Commit fails cleanly (409) instead of recreating the
+  old path.
 - Share tokens are redacted from request logs (`/s/[redacted]`).
 
 ## Tests

@@ -719,3 +719,256 @@ func TestStageCleanupRefusesEscapingLinkAndPrefix(t *testing.T) {
 		t.Fatalf("decoy content = %q, %v", b, err)
 	}
 }
+
+// trashItemID returns the ID of the single trash item after a Delete.
+func trashItemID(t *testing.T, st *Store) string {
+	t.Helper()
+	entries, err := st.Trash()
+	if err != nil {
+		t.Fatalf("Trash: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("trash entries = %+v, want exactly one", entries)
+	}
+	return entries[0].ID
+}
+
+// Deleting the destination directory while an upload is in progress carries
+// the staging directory into the trash item's data tree. Abort must still find
+// and remove it there, so a later Restore leaves no hidden staging debris.
+func TestStageAbortAfterDestinationDeletedToTrash(t *testing.T) {
+	st := newTestStore(t)
+	root := st.Root()
+	docs := filepath.Join(root, "docs")
+	if err := os.MkdirAll(docs, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(docs, "keep.txt"), []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	batch, err := st.NewUploadBatch("docs", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := batch.Add("late.txt", strings.NewReader(strings.Repeat("x", 1024))); err != nil {
+		t.Fatal(err)
+	}
+	stageName := batch.stageName
+	if err := st.Delete("docs"); err != nil {
+		t.Fatalf("delete docs: %v", err)
+	}
+	id := trashItemID(t, st)
+	inTrash := filepath.Join(root, trashDirName, id, trashDataName, stageName)
+	if info, err := os.Stat(inTrash); err != nil || !info.IsDir() {
+		t.Fatalf("staging directory did not move into trash: %v", err)
+	}
+
+	// Abort removes the staging directory from the trash item.
+	batch.Abort()
+	if _, err := os.Stat(inTrash); !os.IsNotExist(err) {
+		t.Fatalf("staging directory survived Abort inside trash: %v", err)
+	}
+	if left := findTmpEntries(t, root); len(left) != 0 {
+		t.Fatalf("staging leftovers after Abort in trash: %v", left)
+	}
+
+	// Restoring the deleted directory brings back only its real contents.
+	if err := st.Restore(id); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	if b, err := os.ReadFile(filepath.Join(docs, "keep.txt")); err != nil || string(b) != "keep" {
+		t.Fatalf("restored keep.txt = %q, %v", b, err)
+	}
+	if _, err := os.Stat(filepath.Join(docs, "late.txt")); !os.IsNotExist(err) {
+		t.Fatalf("aborted part was restored: %v", err)
+	}
+	if left := findTmpEntries(t, root); len(left) != 0 {
+		t.Fatalf("staging leftovers after Restore: %v", left)
+	}
+	entries, err := os.ReadDir(docs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "keep.txt" {
+		names := make([]string, 0, len(entries))
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("restored docs contents = %v, want [keep.txt]", names)
+	}
+}
+
+// Reverse order: the deleted directory is restored before Abort, so the
+// staging directory is back in the served tree and must be removed from there.
+func TestStageAbortAfterTrashRestore(t *testing.T) {
+	st := newTestStore(t)
+	root := st.Root()
+	docs := filepath.Join(root, "docs")
+	if err := os.MkdirAll(docs, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	batch, err := st.NewUploadBatch("docs", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := batch.Add("late.txt", strings.NewReader("staged")); err != nil {
+		t.Fatal(err)
+	}
+	stageName := batch.stageName
+	if err := st.Delete("docs"); err != nil {
+		t.Fatalf("delete docs: %v", err)
+	}
+	id := trashItemID(t, st)
+	if err := st.Restore(id); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	restored := filepath.Join(docs, stageName)
+	if info, err := os.Stat(restored); err != nil || !info.IsDir() {
+		t.Fatalf("staging directory was not restored with its directory: %v", err)
+	}
+	batch.Abort()
+	if _, err := os.Stat(restored); !os.IsNotExist(err) {
+		t.Fatalf("staging directory survived Abort after Restore: %v", err)
+	}
+	if left := findTmpEntries(t, root); len(left) != 0 {
+		t.Fatalf("staging leftovers after restore then abort: %v", left)
+	}
+}
+
+// Purging the trash item removes the staged files with it; Abort afterwards
+// must be a harmless no-op.
+func TestStageAbortAfterTrashPurge(t *testing.T) {
+	st := newTestStore(t)
+	root := st.Root()
+	docs := filepath.Join(root, "docs")
+	if err := os.MkdirAll(docs, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	batch, err := st.NewUploadBatch("docs", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := batch.Add("a.txt", strings.NewReader("staged")); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Delete("docs"); err != nil {
+		t.Fatalf("delete docs: %v", err)
+	}
+	id := trashItemID(t, st)
+	if err := st.Purge(id); err != nil {
+		t.Fatalf("purge: %v", err)
+	}
+	batch.Abort()
+	if left := findTmpEntries(t, root); len(left) != 0 {
+		t.Fatalf("staging leftovers after purge: %v", left)
+	}
+	if _, err := os.Stat(filepath.Join(root, "docs")); !os.IsNotExist(err) {
+		t.Fatalf("purged directory came back: %v", err)
+	}
+}
+
+// A destination deleted mid-upload must make Commit fail cleanly (the staging
+// directory moved into trash) without creating the deleted path or leaving
+// staged debris in the trash item, which Restore later brings back clean.
+func TestStageCommitAfterDestinationDeletedToTrash(t *testing.T) {
+	st := newTestStore(t)
+	root := st.Root()
+	docs := filepath.Join(root, "docs")
+	if err := os.MkdirAll(docs, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(docs, "keep.txt"), []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	batch, err := st.NewUploadBatch("docs", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := batch.Add("late.txt", strings.NewReader("late")); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Delete("docs"); err != nil {
+		t.Fatalf("delete docs: %v", err)
+	}
+	id := trashItemID(t, st)
+	saved, err := batch.Commit()
+	if !errors.Is(err, ErrConflict) {
+		t.Fatalf("Commit after delete = %v (saved %v), want ErrConflict", err, saved)
+	}
+	if len(saved) != 0 {
+		t.Fatalf("Commit after delete saved %v", saved)
+	}
+	if _, err := os.Stat(docs); !os.IsNotExist(err) {
+		t.Fatalf("Commit recreated the deleted destination: %v", err)
+	}
+	if left := findTmpEntries(t, root); len(left) != 0 {
+		t.Fatalf("staging leftovers after failed Commit: %v", left)
+	}
+	if err := st.Restore(id); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	if left := findTmpEntries(t, root); len(left) != 0 {
+		t.Fatalf("staging leftovers after Restore: %v", left)
+	}
+	entries, err := os.ReadDir(docs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "keep.txt" {
+		t.Fatalf("restored docs contents = %d entries, want [keep.txt]", len(entries))
+	}
+}
+
+// Trash cleanup must not be tricked into following a link out of the root:
+// a same-named link inside a trash item's data tree is ignored, and the
+// outside directory it points at is left untouched.
+func TestStageTrashCleanupRefusesLinkEscape(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "data")
+	outside := filepath.Join(base, "outside")
+	docs := filepath.Join(root, "docs")
+	if err := os.MkdirAll(docs, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	st, err := NewStore(root, 64<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch, err := st.NewUploadBatch("docs", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := batch.Add("a.txt", strings.NewReader("x")); err != nil {
+		t.Fatal(err)
+	}
+	stageName := batch.stageName
+	if err := st.Delete("docs"); err != nil {
+		t.Fatalf("delete docs: %v", err)
+	}
+	id := trashItemID(t, st)
+	data := filepath.Join(root, trashDirName, id, trashDataName)
+	// Replace the real staging directory with a link to an outside decoy of
+	// the same name that holds a sentinel file.
+	if err := os.RemoveAll(filepath.Join(data, stageName)); err != nil {
+		t.Fatal(err)
+	}
+	decoy := filepath.Join(outside, stageName)
+	if err := os.MkdirAll(decoy, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(decoy, "keep.txt"), []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	createDirLink(t, outside, filepath.Join(data, stageName))
+
+	batch.Abort()
+	if _, err := os.Stat(filepath.Join(decoy, "keep.txt")); err != nil {
+		t.Fatalf("cleanup followed the link out of root: %v", err)
+	}
+	if b, err := os.ReadFile(filepath.Join(decoy, "keep.txt")); err != nil || string(b) != "keep" {
+		t.Fatalf("outside decoy content = %q, %v", b, err)
+	}
+}
