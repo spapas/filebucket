@@ -71,6 +71,7 @@ func newRouterCfg(st *Store, cfg routerConfig) http.Handler {
 		log.Fatalf("embed: %v", err)
 	}
 	mux.Handle("GET /", uiHeaders(newUIHandler(sub)))
+	mux.HandleFunc("GET /read", newReaderHandler(a, buildReaderPage(sub)))
 
 	mux.HandleFunc("GET /api/list", a.list)
 	mux.HandleFunc("GET /api/search", a.search)
@@ -254,10 +255,9 @@ func uiHeaders(next http.Handler) http.Handler {
 	})
 }
 
-// newUIHandler versions asset URLs in index.html so a stale cached app.js
-// can never be mixed with a fresh index after a deploy.
-func newUIHandler(sub fs.FS) http.Handler {
-	assets := []string{"style.css", "i18n.js", "app.js", "manifest.json", "icon.svg"}
+// assetTag hashes the given embedded assets so a deploy can never mix a
+// stale cached script with a fresh page.
+func assetTag(sub fs.FS, assets []string) string {
 	hash := sha256.New()
 	for _, name := range assets {
 		b, err := fs.ReadFile(sub, name)
@@ -266,7 +266,28 @@ func newUIHandler(sub fs.FS) http.Handler {
 		}
 		hash.Write(b)
 	}
-	tag := fmt.Sprintf("%x", hash.Sum(nil)[:6])
+	return fmt.Sprintf("%x", hash.Sum(nil)[:6])
+}
+
+// versionedPage reads an embedded HTML page and appends an asset hash to the
+// listed URL paths in it. pairs are old,new URL suffixes for each asset.
+func versionedPage(sub fs.FS, page string, tag string, assets []string) []byte {
+	pairs := make([]string, 0, len(assets)*2)
+	for _, a := range assets {
+		pairs = append(pairs, `"/`+a+`"`, `"/`+a+`?v=`+tag+`"`)
+	}
+	b, err := fs.ReadFile(sub, page)
+	if err != nil {
+		log.Fatalf("embed %s: %v", page, err)
+	}
+	return []byte(strings.NewReplacer(pairs...).Replace(string(b)))
+}
+
+// newUIHandler versions asset URLs in index.html so a stale cached app.js
+// can never be mixed with a fresh index after a deploy.
+func newUIHandler(sub fs.FS) http.Handler {
+	assets := []string{"style.css", "i18n.js", "app.js", "manifest.json", "icon.svg"}
+	tag := assetTag(sub, assets)
 	indexHTML, err := fs.ReadFile(sub, "index.html")
 	if err != nil {
 		log.Fatalf("embed index: %v", err)
@@ -288,6 +309,57 @@ func newUIHandler(sub fs.FS) http.Handler {
 		}
 		files.ServeHTTP(w, r)
 	})
+}
+
+// readerCSP is the reader page's own policy. It is stricter than the app
+// page: scripts come only from this origin, while blob:/data: resources are
+// needed for the images and fonts that epub.js extracts from the book.
+// base-uri 'self' (not 'none') is required because epub.js sets a same-origin
+// <base> inside each chapter so relative images and styles resolve; external
+// base URLs are still refused.
+const readerCSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
+	"img-src 'self' data: blob:; font-src 'self' data: blob:; " +
+	"connect-src 'self' blob:; frame-src 'self' blob: about:; " +
+	"object-src 'none'; base-uri 'self'; form-action 'none'"
+
+var readerAssets = []string{"reader.css", "i18n.js", "reader.js", "vendor/epub.min.js", "vendor/jszip.min.js"}
+
+func buildReaderPage(sub fs.FS) []byte {
+	return versionedPage(sub, "read.html", assetTag(sub, readerAssets), readerAssets)
+}
+
+// newReaderHandler serves the reader shell for an existing EPUB only. The
+// page itself resolves the file through /files, so nothing about the book is
+// embedded here; the path is validated early for a clean 404 otherwise.
+func newReaderHandler(a *api, page []byte) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		rel := r.URL.Query().Get("path")
+		if category(rel) != CatEPUB {
+			http.Error(w, ErrNotFound.Error(), http.StatusNotFound)
+			return
+		}
+		full, err := a.store.ResolveExisting(rel)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) || errors.Is(err, ErrBadPath) {
+				http.Error(w, ErrNotFound.Error(), http.StatusNotFound)
+				return
+			}
+			fail(w, err)
+			return
+		}
+		info, err := os.Stat(full)
+		if err != nil || info.IsDir() {
+			http.Error(w, ErrNotFound.Error(), http.StatusNotFound)
+			return
+		}
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Referrer-Policy", "no-referrer")
+		h.Set("Cache-Control", "no-cache")
+		h.Set("Content-Security-Policy", readerCSP)
+		h.Set("Content-Type", "text/html; charset=utf-8")
+		w.Write(page)
+	}
 }
 
 const maxJSONBytes = 1 << 20
@@ -803,6 +875,9 @@ func (a *api) file(w http.ResponseWriter, r *http.Request) {
 			cd = "attachment"
 		}
 		h.Set("Content-Disposition", cd)
+	} else if category(rel) == CatEPUB {
+		// Set explicitly so /files does not depend on platform MIME tables.
+		h.Set("Content-Type", "application/epub+zip")
 	} else if ct := mime.TypeByExtension(path.Ext(rel)); ct != "" {
 		h.Set("Content-Type", ct)
 	} else if cat := category(rel); cat == CatText || cat == CatMarkdown {

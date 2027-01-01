@@ -28,6 +28,10 @@ database, no auth. Put Cloudflare in front for access control.
   Saves detect concurrent changes and unsaved drafts are kept locally.
 - Open `.html`, images, PDF, audio and video in a new tab. HTML runs in a CSP
   sandbox (opaque origin) so it cannot call the app API.
+- **Read `.epub` books** in the browser at `/read?path=<file>`: paginated
+  reading, table of contents, font size, light/sepia/dark themes and reading
+  position remembered per book. Books are fetched as raw files; EPUBs are not
+  treated as text (not editable, not searchable).
 - Search filenames and contents of text/markdown/html files (on-demand walk,
   no index). Operators: `ext:md`, `in:Documents`, `size:>1mb`, with match
   highlighting.
@@ -103,6 +107,34 @@ BUCKET_SHARE_BASE_URL=https://share.example.com
 ```
 
 Rotating the secret invalidates all existing share links.
+
+## EPUB reader
+
+An `.epub` file lists with `cat: "epub"`, shows a **Read** action, and opens
+`GET /read?path=<relative path>`. The reader page is served by the Go binary
+only for an existing `.epub` inside the root (anything else is a 404, and the
+share host still exposes only `/s/*`). It carries its own stricter CSP, separate
+from the app page's `uiHeaders` policy, so the rest of the UI is unchanged.
+
+`web/reader.js` fetches the book from `/files?path=...`, checks the zip
+structure with JSZip first (missing `META-INF/container.xml` → "not a readable
+EPUB"; encrypted content / DRM → clear error instead of a blank page), then
+renders it with epub.js in paginated mode with `allowScriptedContent: false`.
+Controls: previous/next buttons and arrow keys, contents from the book's
+navigation, font size +/−, theme cycling (light/sepia/dark), progress percent,
+and the reading position (CFI) kept in `localStorage` keyed by the book path.
+The document title is the book's title. A back link returns to the folder.
+
+Vendored dependencies (no build step, no `node_modules`):
+
+- `web/vendor/epub.min.js` — [epub.js](https://github.com/futurepress/epub.js)
+  `0.3.93`, BSD-2-Clause; licence in `web/vendor/EPUBJS-LICENSE.txt`.
+- `web/vendor/jszip.min.js` — [JSZip](https://github.com/Stuk/jszip)
+  `3.10.1`, MIT or GPL-3.0-or-later; licence in
+  `web/vendor/JSZIP-LICENSE.markdown`.
+
+Not in scope yet: reading through share links, in-book search, `.mobi` and
+other formats.
 
 ## Docker
 

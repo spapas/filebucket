@@ -4,6 +4,7 @@ const $ = (s) => document.querySelector(s);
 const t = (key, vars) => window.i18n.t(key, vars);
 
 const OPEN_CATS = new Set(["html", "image", "pdf", "audio", "video"]);
+const READ_CAT = "epub";
 const ERROR_KEYS = {
   "bad path": "errBadPath",
   "not found": "errNotFound",
@@ -451,6 +452,7 @@ async function api(url, opts) {
 const fileURL = (p, dl) => "/files?path=" + encodeURIComponent(p) + (dl ? "&download=1" : "");
 const zipURL = (paths) => "/api/zip?" + paths.map((p) => "path=" + encodeURIComponent(p)).join("&");
 const folderURL = (p) => p ? "/?path=" + encodeURIComponent(p) : "/";
+const readURL = (p) => "/read?path=" + encodeURIComponent(p);
 
 // normPath drops leading and trailing slashes so a folder path spelled with a
 // trailing slash still matches the paths returned by the server.
@@ -578,6 +580,9 @@ function fileActions(e) {
   if (e.cat === "text" || e.cat === "markdown") {
     html += `<button data-act="edit" data-path="${esc(e.path)}" data-cat="${esc(e.cat)}">${esc(t("edit"))}</button>`;
   }
+  if (e.cat === READ_CAT) {
+    html += `<a href="${readURL(e.path)}">${esc(t("read"))}</a>`;
+  }
   if (OPEN_CATS.has(e.cat)) {
     html += `<a href="${fileURL(e.path)}" target="_blank" rel="noopener">${esc(t("open"))}</a>`;
   }
@@ -604,7 +609,7 @@ function renderRows(entries) {
   $("#grid").hidden = !showGrid || sorted.length === 0;
 
   $("#rows").innerHTML = sorted.map((e) => {
-    const icon = e.dir ? "📁 " : (e.cat === "image" ? "🖼️ " : "📄 ");
+    const icon = e.dir ? "📁 " : (e.cat === "image" ? "🖼️ " : e.cat === READ_CAT ? "📖 " : "📄 ");
     const check = checks
       ? `<td class="chk"><input type="checkbox" class="sel" data-sel="${esc(e.path)}"${state.selected.has(e.path) ? " checked" : ""}></td>`
       : `<td class="chk"></td>`;
@@ -621,7 +626,7 @@ function renderRows(entries) {
   $("#grid").innerHTML = sorted.map((e) => {
     const thumb = !e.dir && e.cat === "image"
       ? `<img loading="lazy" src="${fileURL(e.path)}" alt="">`
-      : `<span class="ico">${e.dir ? "📁" : "📄"}</span>`;
+      : `<span class="ico">${e.dir ? "📁" : e.cat === READ_CAT ? "📖" : "📄"}</span>`;
     const check = checks
       ? `<input type="checkbox" class="sel card-sel" data-sel="${esc(e.path)}"${state.selected.has(e.path) ? " checked" : ""}>`
       : "";
@@ -681,6 +686,10 @@ function openFile(path, cat) {
   }
   if (cat === "image") {
     openLightbox(path);
+    return;
+  }
+  if (cat === READ_CAT) {
+    window.location.href = readURL(path);
     return;
   }
   if (OPEN_CATS.has(cat)) {
