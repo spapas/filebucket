@@ -224,10 +224,13 @@ Measured on Docker Desktop (Windows), idle after start:
 - Internal `.fb-*` names are reserved case-insensitively, so `.FB-shares.json`
   cannot alias the share registry on Windows or default macOS volumes.
 - Drop-box uploads never overwrite: a name clash is saved as `file (1).ext`.
-  A failed multipart request commits no files (parts are staged first).
-  Upload commits copy to a hidden temp file beside the destination when the
-  staging directory and destination are on different filesystems (mounted
-  sub-volumes).
+  A failed multipart request commits no files: parts are staged first in a
+  hidden `.fb-tmp-stage-*` directory beside the destination (in it, or in its
+  nearest existing ancestor before it is created), so a read-only
+  `BUCKET_ROOT` with a writable nested directory or mounted sub-volume still
+  accepts uploads. Upload commits copy to a hidden temp file beside the
+  destination when the staging directory and destination are on different
+  filesystems (mounted sub-volumes).
 - Share tokens are redacted from request logs (`/s/[redacted]`).
 
 ## Tests
