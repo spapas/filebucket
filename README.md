@@ -230,13 +230,17 @@ Measured on Docker Desktop (Windows), idle after start:
   `BUCKET_ROOT` with a writable nested directory or mounted sub-volume still
   accepts uploads. Upload commits copy to a hidden temp file beside the
   destination when the staging directory and destination are on different
-  filesystems (mounted sub-volumes). If the destination directory is renamed
-  while an upload is in progress the staging directory moves with it: Abort
-  and error paths remove every copy of it by its unique hidden name (also
-  when the destination was deleted to the trash, and when a failed
-  cross-device trash move left both the source and the trash copy behind, so
-  a later restore brings back no staging debris), and Commit fails cleanly
-  (409) instead of recreating the old path.
+  filesystems (mounted sub-volumes). The Store tracks every active staging
+  directory in a registry (staging path → batch) and updates it whenever an
+  operation moves or deletes a directory, so no tree search is ever needed and
+  tracking does not depend on bucket size or depth. If the destination
+  directory is renamed while an upload is in progress the staging directory
+  moves with it: Abort and error paths remove exactly the registered copies of
+  it (also when the destination was deleted to the trash, restored, or when a
+  failed cross-device trash move or rename left both the source and the moved
+  copy behind, so a later restore brings back no staging debris) after
+  re-validating each path as a real hidden directory in an allowed location,
+  and Commit fails cleanly (409) instead of recreating the old path.
 - Share tokens are redacted from request logs (`/s/[redacted]`).
 
 ## Tests
