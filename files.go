@@ -67,6 +67,7 @@ const (
 
 var (
 	ErrBadPath       = errors.New("bad path")
+	ErrBadMultipart  = errors.New("upload is not multipart/form-data")
 	ErrNotFound      = errors.New("not found")
 	ErrExists        = errors.New("already exists")
 	ErrTooBig        = errors.New("too big")

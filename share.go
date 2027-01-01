@@ -582,7 +582,8 @@ func (a *api) shareUpload(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, a.store.MaxUpload())
 	mr, err := r.MultipartReader()
 	if err != nil {
-		fail(w, ErrBadPath)
+		logMultipartFail(r, err)
+		fail(w, ErrBadMultipart)
 		return
 	}
 	for {
@@ -602,6 +603,7 @@ func (a *api) shareUpload(w http.ResponseWriter, r *http.Request) {
 		p, err := a.store.Upload(payload.Path, name, part)
 		part.Close()
 		if err != nil {
+			log.Printf("share upload: dir=%q filename=%q: %v", payload.Path, name, err)
 			fail(w, err)
 			return
 		}
