@@ -28,6 +28,7 @@ const (
 	CatPDF
 	CatAudio
 	CatVideo
+	CatEPUB
 )
 
 func (c Category) String() string {
@@ -46,6 +47,8 @@ func (c Category) String() string {
 		return "audio"
 	case CatVideo:
 		return "video"
+	case CatEPUB:
+		return "epub"
 	default:
 		return "other"
 	}
@@ -180,6 +183,8 @@ func category(name string) Category {
 		return CatAudio
 	case ".mp4", ".webm", ".mov", ".mkv", ".m4v", ".ogv":
 		return CatVideo
+	case ".epub":
+		return CatEPUB
 	case ".txt", ".text", ".log", ".csv", ".tsv", ".json", ".xml", ".yaml", ".yml",
 		".toml", ".ini", ".cfg", ".conf", ".go", ".py", ".js", ".ts", ".css",
 		".sh", ".bat", ".ps1", ".sql", ".c", ".h", ".rs", ".java", ".kt",
