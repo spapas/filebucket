@@ -304,7 +304,11 @@ func (s *Store) moveToTrash(rel, full string) error {
 		return err
 	}
 	if err := moveEntry(full, filepath.Join(idDir, trashDataName)); err != nil {
-		os.RemoveAll(idDir)
+		// If the copy into the trash succeeded but the source could not be
+		// fully removed, the trash copy may be the only complete one: keep it.
+		if !errors.Is(err, errSourceCleanup) {
+			os.RemoveAll(idDir)
+		}
 		return err
 	}
 	return nil

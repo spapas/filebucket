@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -18,6 +19,19 @@ func simulateCrossDevice(t *testing.T, fail func(oldname, newname string) bool) 
 		return orig(oldname, newname)
 	}
 	t.Cleanup(func() { renameEntry = orig })
+}
+
+// simulateCleanupFailure makes os.RemoveAll fail when it is called on a path.
+func simulateCleanupFailure(t *testing.T, fail func(path string) bool) {
+	t.Helper()
+	orig := removeAllEntry
+	removeAllEntry = func(path string) error {
+		if fail(path) {
+			return &os.PathError{Op: "removeall", Path: path, Err: os.ErrPermission}
+		}
+		return orig(path)
+	}
+	t.Cleanup(func() { removeAllEntry = orig })
 }
 
 func TestMoveEntryFallbackCopiesFileAndRemovesSource(t *testing.T) {
@@ -135,5 +149,83 @@ func TestDeleteAndRestoreAcrossFilesystems(t *testing.T) {
 	}
 	if entries, err := st.Trash(); err != nil || len(entries) != 0 {
 		t.Fatalf("trash not empty after restore: %v, %v", entries, err)
+	}
+}
+
+func TestMoveEntrySourceCleanupFailureIsReported(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "a.md")
+	dst := filepath.Join(dir, "b.md")
+	if err := os.WriteFile(src, []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	simulateCrossDevice(t, func(oldname, newname string) bool { return oldname == src })
+	simulateCleanupFailure(t, func(path string) bool { return path == src })
+
+	err := moveEntry(src, dst)
+	if !errors.Is(err, errSourceCleanup) {
+		t.Fatalf("moveEntry = %v, want errSourceCleanup", err)
+	}
+	if got, err := os.ReadFile(dst); err != nil || string(got) != "hello" {
+		t.Fatalf("dst = %q, %v; the copy must be kept", got, err)
+	}
+}
+
+func TestDeleteKeepsTrashCopyWhenSourceCleanupFails(t *testing.T) {
+	st := newTestStore(t)
+	if err := os.MkdirAll(filepath.Join(st.Root(), "ebooks", "books"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rel := "ebooks/books/book.md"
+	full := filepath.Join(st.Root(), "ebooks", "books", "book.md")
+	if err := os.WriteFile(full, []byte("chapter"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	simulateCrossDevice(t, func(oldname, newname string) bool { return filepath.Dir(oldname) == filepath.Dir(full) })
+	// The copy into the trash works, but removing the source does not.
+	simulateCleanupFailure(t, func(path string) bool { return path == full })
+
+	if err := st.Delete(rel); !errors.Is(err, errSourceCleanup) {
+		t.Fatalf("Delete = %v, want errSourceCleanup", err)
+	}
+	entries, err := st.Trash()
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("trash copy was lost: %v, %v", entries, err)
+	}
+	if entries[0].Path != rel {
+		t.Fatalf("trash entry = %+v", entries[0])
+	}
+	got, err := os.ReadFile(filepath.Join(st.Root(), trashDirName, entries[0].ID, trashDataName))
+	if err != nil || string(got) != "chapter" {
+		t.Fatalf("trash data = %q, %v", got, err)
+	}
+}
+
+type fakeInfo struct {
+	os.FileInfo
+	mode os.FileMode
+}
+
+func (f fakeInfo) Mode() os.FileMode { return f.mode }
+func (f fakeInfo) IsDir() bool       { return f.mode.IsDir() }
+
+func TestCopyEntryInfoRejectsSpecialFiles(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "pipe")
+	dst := filepath.Join(dir, "copy")
+	if err := os.WriteFile(src, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []os.FileMode{os.ModeNamedPipe | 0o600, os.ModeSocket | 0o600, os.ModeDevice | 0o600} {
+		created, err := copyEntryInfo(src, dst, fakeInfo{mode: mode})
+		if !errors.Is(err, errUnsupportedType) {
+			t.Fatalf("copyEntryInfo(%v) error = %v, want errUnsupportedType", mode, err)
+		}
+		if created {
+			t.Fatalf("copyEntryInfo(%v) created a destination for an unsupported type", mode)
+		}
+		if _, err := os.Lstat(dst); !os.IsNotExist(err) {
+			t.Fatalf("copyEntryInfo(%v) left a file behind: %v", mode, err)
+		}
 	}
 }
