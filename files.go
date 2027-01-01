@@ -308,8 +308,12 @@ func (s *Store) moveToTrash(rel, full string) error {
 		os.RemoveAll(idDir)
 		return err
 	}
-	if err := os.Rename(full, filepath.Join(idDir, trashDataName)); err != nil {
-		os.RemoveAll(idDir)
+	if err := moveEntry(full, filepath.Join(idDir, trashDataName)); err != nil {
+		// If the copy into the trash succeeded but the source could not be
+		// fully removed, the trash copy may be the only complete one: keep it.
+		if !errors.Is(err, errSourceCleanup) {
+			os.RemoveAll(idDir)
+		}
 		return err
 	}
 	return nil
@@ -540,7 +544,7 @@ func (s *Store) Restore(id string) error {
 	if err := os.MkdirAll(filepath.Dir(target), dirPerm); err != nil {
 		return err
 	}
-	if err := os.Rename(filepath.Join(idDir, trashDataName), target); err != nil {
+	if err := moveEntry(filepath.Join(idDir, trashDataName), target); err != nil {
 		return err
 	}
 	return os.RemoveAll(idDir)
@@ -580,7 +584,7 @@ func (s *Store) Rename(from, to string) error {
 	if _, err := os.Lstat(dst); err == nil {
 		return ErrExists
 	}
-	return os.Rename(src, dst)
+	return moveEntry(src, dst)
 }
 
 func etagFor(info os.FileInfo) string {
