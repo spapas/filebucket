@@ -200,11 +200,14 @@ func TestStageCrossDeviceStillCommits(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		moved := filepath.Join(root, filepath.Base(batch.stage))
+		moved := filepath.Join(root, batch.stageName)
 		if err := os.Rename(batch.stage, moved); err != nil {
 			t.Fatal(err)
 		}
+		// Treat the root as the original staging location, as it was before
+		// staging moved beside the destination.
 		batch.stage = moved
+		batch.stageOrig = moved
 		return batch
 	}
 
@@ -480,5 +483,239 @@ func TestStageCleanupOnCommitAbortAndErrors(t *testing.T) {
 	}
 	if names := listNames(t, st, "docs"); len(names) != 1 || names[0] != "ok.txt" {
 		t.Fatalf("docs listing = %v, want [ok.txt]", names)
+	}
+}
+
+// If the destination directory is renamed through Store.Rename while a
+// multipart upload is in progress, the staging directory moves with it.
+// Abort must still find and remove it by its unique hidden name.
+func TestStageAbortAfterDestinationRenamed(t *testing.T) {
+	st := newTestStore(t)
+	root := st.Root()
+	docs := filepath.Join(root, "docs")
+	if err := os.MkdirAll(docs, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	batch, err := st.NewUploadBatch("docs", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := batch.Add("part-one.txt", strings.NewReader("staged data")); err != nil {
+		t.Fatal(err)
+	}
+	stage := batch.stage
+	if filepath.Dir(stage) != docs {
+		t.Fatalf("staging directory = %q, want inside %q", stage, docs)
+	}
+	// Renaming docs to archive moves the staging directory with it.
+	if err := st.Rename("docs", "archive"); err != nil {
+		t.Fatalf("rename docs -> archive: %v", err)
+	}
+	moved := filepath.Join(root, "archive", filepath.Base(stage))
+	if info, err := os.Stat(moved); err != nil || !info.IsDir() {
+		t.Fatalf("staging directory did not move with the renamed destination: %v", err)
+	}
+
+	batch.Abort()
+	if _, err := os.Stat(moved); !os.IsNotExist(err) {
+		t.Fatalf("staging directory survived Abort after rename: %v", err)
+	}
+	if _, err := os.Stat(stage); !os.IsNotExist(err) {
+		t.Fatalf("staging directory still at the old path after Abort: %v", err)
+	}
+	if left := findTmpEntries(t, root); len(left) != 0 {
+		t.Fatalf("staging leftovers after Abort: %v", left)
+	}
+	entries, err := os.ReadDir(filepath.Join(root, "archive"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("archive contents after Abort = %v, want empty", entries)
+	}
+
+	// Parts added after the rename still land in the moved staging directory
+	// and are cleaned up on Abort too.
+	batch2, err := st.NewUploadBatch("archive", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Rename("archive", "renamed-again"); err != nil {
+		t.Fatalf("rename archive: %v", err)
+	}
+	if err := batch2.Add("part-two.txt", strings.NewReader("after rename")); err != nil {
+		t.Fatalf("add after rename: %v", err)
+	}
+	if batch2.stage != filepath.Join(root, "renamed-again", batch2.stageName) {
+		t.Fatalf("staging path after rename = %q", batch2.stage)
+	}
+	batch2.Abort()
+	if left := findTmpEntries(t, root); len(left) != 0 {
+		t.Fatalf("staging leftovers after second Abort: %v", left)
+	}
+}
+
+// Commit after the destination was renamed mid-upload must fail cleanly and
+// leave no staged debris, and must not silently recreate the old path.
+func TestStageCommitAfterDestinationRenamed(t *testing.T) {
+	st := newTestStore(t)
+	root := st.Root()
+	docs := filepath.Join(root, "docs")
+	if err := os.MkdirAll(docs, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(docs, "keep.txt"), []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Staged directly in the destination directory, which is then renamed.
+	batch, err := st.NewUploadBatch("docs", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := batch.Add("late.txt", strings.NewReader("late content")); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Rename("docs", "archive"); err != nil {
+		t.Fatalf("rename docs -> archive: %v", err)
+	}
+	saved, err := batch.Commit()
+	if !errors.Is(err, ErrConflict) {
+		t.Fatalf("Commit after rename = %v (saved %v), want ErrConflict", err, saved)
+	}
+	if len(saved) != 0 {
+		t.Fatalf("Commit after rename saved %v, want nothing", saved)
+	}
+	if _, err := os.Stat(filepath.Join(root, "docs")); !os.IsNotExist(err) {
+		t.Fatalf("Commit recreated the renamed destination: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "archive", "late.txt")); !os.IsNotExist(err) {
+		t.Fatalf("Commit wrote into the renamed directory: %v", err)
+	}
+	if b, err := os.ReadFile(filepath.Join(root, "archive", "keep.txt")); err != nil || string(b) != "keep" {
+		t.Fatalf("existing file in renamed directory = %q, %v", b, err)
+	}
+	if left := findTmpEntries(t, root); len(left) != 0 {
+		t.Fatalf("staging leftovers after Commit failure: %v", left)
+	}
+
+	// Same for a destination nested below the renamed ancestor: staging sits
+	// in the nearest existing ancestor (docs) and moves with it.
+	if err := st.Rename("archive", "docs"); err != nil {
+		t.Fatalf("rename archive -> docs: %v", err)
+	}
+	batch, err = st.NewUploadBatch("docs/new", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := batch.Add("nested.txt", strings.NewReader("nested content")); err != nil {
+		t.Fatal(err)
+	}
+	if filepath.Dir(batch.stage) != docs {
+		t.Fatalf("nested staging directory = %q, want inside %q", batch.stage, docs)
+	}
+	if err := st.Rename("docs", "archive"); err != nil {
+		t.Fatalf("rename docs -> archive (nested): %v", err)
+	}
+	saved, err = batch.Commit()
+	if !errors.Is(err, ErrConflict) {
+		t.Fatalf("nested Commit after rename = %v (saved %v), want ErrConflict", err, saved)
+	}
+	if len(saved) != 0 {
+		t.Fatalf("nested Commit after rename saved %v, want nothing", saved)
+	}
+	if _, err := os.Stat(filepath.Join(root, "docs")); !os.IsNotExist(err) {
+		t.Fatalf("nested Commit recreated the renamed ancestor: %v", err)
+	}
+	if left := findTmpEntries(t, root); len(left) != 0 {
+		t.Fatalf("staging leftovers after nested Commit failure: %v", left)
+	}
+}
+
+// Cleanup of a moved staging directory must never follow a link out of the
+// root, and must not remove an unrelated directory that shares a prefix.
+func TestStageCleanupRefusesEscapingLinkAndPrefix(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "data")
+	outside := filepath.Join(base, "outside")
+	if err := os.MkdirAll(filepath.Join(root, "docs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	st, err := NewStore(root, 64<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch, err := st.NewUploadBatch("docs", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := batch.Add("a.txt", strings.NewReader("x")); err != nil {
+		t.Fatal(err)
+	}
+	stageName := batch.stageName
+
+	// An unrelated directory with a similar (not exact) name must survive.
+	other := filepath.Join(root, "docs", stageName+"-other")
+	if err := os.MkdirAll(other, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// A link pointing outside root must not be traversed to look for staging.
+	createDirLink(t, outside, filepath.Join(root, "docs", "escape"))
+	// A directory outside root holding a same-named staging directory must
+	// never be touched, even when the real staging directory is gone.
+	decoy := filepath.Join(outside, stageName)
+	if err := os.MkdirAll(decoy, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(decoy, "keep.txt"), []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Move the real staging directory away from its recorded path so Abort
+	// has to locate it by its unique name under the root.
+	movedParent := filepath.Join(root, "moved-parent")
+	if err := os.MkdirAll(movedParent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(batch.stage, filepath.Join(movedParent, stageName)); err != nil {
+		t.Fatal(err)
+	}
+	batch.stage = filepath.Join(root, "gone", stageName) // force the walk
+	batch.Abort()
+	if _, err := os.Stat(filepath.Join(movedParent, stageName)); !os.IsNotExist(err) {
+		t.Fatalf("moved staging directory survived Abort: %v", err)
+	}
+
+	left := findTmpEntries(t, root)
+	leftover := left[:0]
+	for _, p := range left {
+		if p != other {
+			leftover = append(leftover, p)
+		}
+	}
+	if len(leftover) != 0 {
+		t.Fatalf("staging leftovers: %v", leftover)
+	}
+	if _, err := os.Stat(other); err != nil {
+		t.Fatalf("similar-named directory was removed: %v", err)
+	}
+	contents, err := os.ReadDir(outside)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundDecoy := false
+	for _, e := range contents {
+		if e.Name() == stageName {
+			foundDecoy = true
+		}
+	}
+	if !foundDecoy {
+		t.Fatal("cleanup removed a same-named directory outside the root")
+	}
+	if b, err := os.ReadFile(filepath.Join(decoy, "keep.txt")); err != nil || string(b) != "keep" {
+		t.Fatalf("decoy content = %q, %v", b, err)
 	}
 }

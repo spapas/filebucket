@@ -230,7 +230,10 @@ Measured on Docker Desktop (Windows), idle after start:
   `BUCKET_ROOT` with a writable nested directory or mounted sub-volume still
   accepts uploads. Upload commits copy to a hidden temp file beside the
   destination when the staging directory and destination are on different
-  filesystems (mounted sub-volumes).
+  filesystems (mounted sub-volumes). If the destination directory is renamed
+  while an upload is in progress the staging directory moves with it: Abort
+  and error paths still remove it by its unique hidden name, and Commit fails
+  cleanly (409) instead of recreating the old path.
 - Share tokens are redacted from request logs (`/s/[redacted]`).
 
 ## Tests

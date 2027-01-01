@@ -1050,12 +1050,18 @@ type UploadBatch struct {
 	relDir    string
 	dir       string
 	noReplace bool
+	// stage is the staging directory's current path, stageOrig the path where
+	// it was created and stageName its unique hidden base name. Cleanup finds
+	// the directory by stageName if stageOrig was moved with a renamed
+	// destination directory, and Commit refuses to commit after such a move.
 	stage     string
+	stageOrig string
+	stageName string
 	entries   []stagedUpload
 }
 
 type stagedUpload struct {
-	tmp  string
+	part string
 	name string
 }
 
@@ -1082,11 +1088,12 @@ func (s *Store) NewUploadBatch(relDir string, noReplace bool) (*UploadBatch, err
 	}
 	// The staging directory must be a fresh, hidden direct child of the
 	// validated base directory; anything else is not ours to use.
-	if filepath.Dir(filepath.Clean(stage)) != base || !hasHiddenName(filepath.Base(stage)) {
+	name := filepath.Base(stage)
+	if filepath.Dir(filepath.Clean(stage)) != base || !hasHiddenName(name) {
 		os.RemoveAll(stage)
 		return nil, ErrBadPath
 	}
-	return &UploadBatch{s: s, relDir: relDir, dir: dir, noReplace: noReplace, stage: stage}, nil
+	return &UploadBatch{s: s, relDir: relDir, dir: dir, noReplace: noReplace, stage: stage, stageOrig: stage, stageName: name}, nil
 }
 
 // stageBase returns the existing directory an upload batch stages in: dir
@@ -1131,10 +1138,14 @@ func (b *UploadBatch) Add(filename string, r io.Reader) error {
 	if name == "" {
 		return ErrBadPath
 	}
-	if b.stage == "" {
+	if b.stage == "" || b.stageName == "" {
 		return ErrBadPath
 	}
-	tmp, err := os.CreateTemp(b.stage, "part-*")
+	cur := b.currentStage()
+	if cur == "" {
+		return ErrNotFound
+	}
+	tmp, err := os.CreateTemp(cur, "part-*")
 	if err != nil {
 		return err
 	}
@@ -1153,46 +1164,173 @@ func (b *UploadBatch) Add(filename string, r io.Reader) error {
 		os.Remove(tmpName)
 		return err
 	}
-	b.entries = append(b.entries, stagedUpload{tmp: tmpName, name: name})
+	b.entries = append(b.entries, stagedUpload{part: filepath.Base(tmpName), name: name})
 	return nil
+}
+
+// currentStage resolves the staging directory's present location, which may
+// differ from where it was created if the destination directory (or one of its
+// ancestors) was renamed through Store.Rename while the upload was in
+// progress. It returns "" when the directory cannot be found.
+func (b *UploadBatch) currentStage() string {
+	if b.stageName == "" {
+		return ""
+	}
+	cur := b.s.findStage(b.stage, b.stageName)
+	if cur != "" {
+		b.stage = cur
+	}
+	return cur
 }
 
 // Abort discards all staged files. Safe to call more than once.
 func (b *UploadBatch) Abort() {
-	if b.stage != "" {
-		b.s.removeStage(b.stage)
+	if b.stageName != "" {
+		b.s.removeStage(b.stage, b.stageName)
 		b.stage = ""
+		b.stageName = ""
+		b.stageOrig = ""
 	}
 }
 
-// removeStage deletes a batch's hidden staging directory. The parent is
-// resolved first, so cleanup never follows a symlink or junction that swapped
-// the staging directory's parent after staging began and never escapes the
-// root.
-func (s *Store) removeStage(stage string) {
-	name := filepath.Base(stage)
-	if !hasHiddenName(name) {
+// stageAt returns the path of the hidden directory name directly inside the
+// canonical directory parent, or "" when no such real directory exists there.
+// The parent must resolve to a directory inside the root and the entry itself
+// must not be a symbolic link or junction.
+func (s *Store) stageAt(parent, name string) string {
+	if name == "" || !hasHiddenName(name) || filepath.Base(name) != name {
+		return ""
+	}
+	realParent, err := realPath(parent)
+	if err != nil {
+		return ""
+	}
+	if err := s.canonicalWithinRoot(realParent); err != nil {
+		return ""
+	}
+	cand := filepath.Join(realParent, name)
+	if _, isLink, err := pathLink(cand); err != nil || isLink {
+		return ""
+	}
+	info, err := os.Lstat(cand)
+	if err != nil || !info.IsDir() {
+		return ""
+	}
+	realCand, err := realPath(cand)
+	if err != nil || realCand != cand {
+		return ""
+	}
+	return cand
+}
+
+// findStage locates a batch's staging directory. The recorded path is tried
+// first; if it is gone (the destination directory was renamed and the staging
+// directory moved with it), the root is searched with a bounded walk that
+// never follows symbolic links or junctions, and only a directory whose exact
+// hidden name matches the batch's unique token is accepted.
+func (s *Store) findStage(stage, name string) string {
+	if name == "" || !hasHiddenName(name) || filepath.Base(name) != name {
+		return ""
+	}
+	if stage != "" && filepath.Base(stage) == name {
+		if p := s.stageAt(filepath.Dir(stage), name); p != "" {
+			return p
+		}
+	}
+	const maxStageWalkDepth = 64
+	const maxStageWalkDirs = 10000
+	type walkItem struct {
+		dir   string
+		depth int
+	}
+	queue := []walkItem{{dir: s.root}}
+	visited := 0
+	for len(queue) > 0 {
+		it := queue[0]
+		queue = queue[1:]
+		if it.depth > maxStageWalkDepth || visited >= maxStageWalkDirs {
+			continue
+		}
+		entries, err := os.ReadDir(it.dir)
+		if err != nil {
+			continue
+		}
+		visited++
+		for _, e := range entries {
+			ename := e.Name()
+			if ename == name {
+				if p := s.stageAt(it.dir, name); p != "" {
+					return p
+				}
+				continue
+			}
+			if hasHiddenName(ename) || !e.IsDir() {
+				continue
+			}
+			full := filepath.Join(it.dir, ename)
+			if _, isLink, err := pathLink(full); err != nil || isLink {
+				continue
+			}
+			real, err := realPath(full)
+			if err != nil {
+				continue
+			}
+			if err := s.canonicalWithinRoot(real); err != nil {
+				continue
+			}
+			queue = append(queue, walkItem{dir: real, depth: it.depth + 1})
+		}
+	}
+	return ""
+}
+
+// removeStage deletes a batch's hidden staging directory wherever it now
+// lives. The path is located and validated first (parent resolved inside the
+// root, entry not a link, exact hidden name match), so cleanup never follows a
+// symlink or junction out of the root and never deletes anything that is not
+// this batch's staging directory.
+func (s *Store) removeStage(stage, name string) {
+	target := s.findStage(stage, name)
+	if target == "" || filepath.Base(target) != name {
 		return
 	}
-	parent, err := realPath(filepath.Dir(stage))
+	parent, err := realPath(filepath.Dir(target))
 	if err != nil {
 		return
 	}
 	if err := s.canonicalWithinRoot(parent); err != nil {
 		return
 	}
-	os.RemoveAll(filepath.Join(parent, name))
+	if filepath.Join(parent, name) != target {
+		return
+	}
+	if _, isLink, err := pathLink(target); err != nil || isLink {
+		return
+	}
+	os.RemoveAll(target)
 }
 
 // Commit moves every staged file into the destination directory and returns
 // its root-relative path. Drop batches never replace existing files.
 func (b *UploadBatch) Commit() ([]string, error) {
-	if b.stage == "" {
+	if b.stage == "" || b.stageName == "" {
 		return nil, ErrBadPath
 	}
 	defer b.Abort()
 	if len(b.entries) == 0 {
 		return []string{}, nil
+	}
+	// Staging moves with its directory when the destination (or an ancestor
+	// of it) is renamed mid-upload. Committing into the old logical path
+	// would silently recreate the renamed directory, so the request fails
+	// cleanly instead; Abort still removes the staging directory wherever it
+	// went.
+	cur := b.currentStage()
+	if cur == "" {
+		return nil, ErrNotFound
+	}
+	if cur != b.stageOrig {
+		return nil, ErrConflict
 	}
 	if err := os.MkdirAll(b.dir, dirPerm); err != nil {
 		return nil, err
@@ -1209,12 +1347,20 @@ func (b *UploadBatch) Commit() ([]string, error) {
 	}
 	saved := make([]string, 0, len(b.entries))
 	for _, ent := range b.entries {
+		cur := b.currentStage()
+		if cur == "" {
+			return saved, ErrNotFound
+		}
+		if cur != b.stageOrig {
+			return saved, ErrConflict
+		}
+		tmp := filepath.Join(cur, ent.part)
 		var dest string
 		var err error
 		if b.noReplace {
-			dest, err = b.commitUnique(ent.tmp, ent.name)
+			dest, err = b.commitUnique(tmp, ent.name)
 		} else {
-			dest, err = b.commitReplace(ent.tmp, ent.name)
+			dest, err = b.commitReplace(tmp, ent.name)
 		}
 		if err != nil {
 			return saved, err
