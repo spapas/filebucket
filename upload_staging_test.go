@@ -972,3 +972,154 @@ func TestStageTrashCleanupRefusesLinkEscape(t *testing.T) {
 		t.Fatalf("outside decoy content = %q, %v", b, err)
 	}
 }
+
+// nonDecoyTmp returns staged temp entries left under root other than a
+// look-alike directory this test planted for an unrelated batch.
+func nonDecoyTmp(t *testing.T, root, decoyName string) []string {
+	t.Helper()
+	var left []string
+	for _, p := range findTmpEntries(t, root) {
+		if filepath.Base(p) != decoyName {
+			left = append(left, p)
+		}
+	}
+	return left
+}
+
+// A cross-device trash move whose source cleanup failed keeps both the source
+// directory and the trash copy (moveEntry), so the batch's staging directory
+// exists in two places at once. Abort must remove every validated copy, not
+// stop at the first one, so a later Restore brings back a clean tree.
+func TestStageAbortRemovesAllCopiesAfterPartialCrossDeviceTrashMove(t *testing.T) {
+	st := newTestStore(t)
+	root := st.Root()
+	docs := filepath.Join(root, "docs")
+	if err := os.MkdirAll(docs, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(docs, "note.txt"), []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// An unrelated hidden directory with a similar (not exact) name: both
+	// copies of it (source and trash) must survive cleanup.
+	decoyName := tmpPrefix + "stage-decoy"
+	if err := os.MkdirAll(filepath.Join(docs, decoyName), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	batch, err := st.NewUploadBatch("docs", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := batch.Add("late.txt", strings.NewReader(strings.Repeat("p", 4096))); err != nil {
+		t.Fatal(err)
+	}
+	stageName := batch.stageName
+
+	// The trash move falls back to a cross-device copy and removing the
+	// source fails, so moveEntry deliberately keeps both copies.
+	simulateCrossDevice(t, func(oldname, newname string) bool {
+		return oldname == docs && filepath.Base(newname) == trashDataName
+	})
+	simulateCleanupFailure(t, func(path string) bool { return path == docs })
+	if err := st.Delete("docs"); !errors.Is(err, errSourceCleanup) {
+		t.Fatalf("Delete = %v, want errSourceCleanup", err)
+	}
+	id := trashItemID(t, st)
+	trashData := filepath.Join(root, trashDirName, id, trashDataName)
+	source := filepath.Join(docs, stageName)
+	inTrash := filepath.Join(trashData, stageName)
+	for _, p := range []string{source, inTrash} {
+		if info, err := os.Stat(p); err != nil || !info.IsDir() {
+			t.Fatalf("staging copy %s missing after partial move: %v", p, err)
+		}
+	}
+
+	batch.Abort()
+	if left := nonDecoyTmp(t, root, decoyName); len(left) != 0 {
+		t.Fatalf("staging leftovers after Abort: %v", left)
+	}
+	for _, p := range []string{source, inTrash} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("staging copy %s survived Abort: %v", p, err)
+		}
+	}
+	for _, p := range []string{filepath.Join(docs, decoyName), filepath.Join(trashData, decoyName)} {
+		if info, err := os.Stat(p); err != nil || !info.IsDir() {
+			t.Fatalf("unrelated hidden directory %s was removed: %v", p, err)
+		}
+	}
+
+	// Restoring the trash copy brings back a clean directory: only the real
+	// contents, no staging debris and no aborted part. The source directory
+	// still exists, so Restore picks a unique name for the restored copy.
+	if err := st.Restore(id); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	if left := nonDecoyTmp(t, root, decoyName); len(left) != 0 {
+		t.Fatalf("staging leftovers after Restore: %v", left)
+	}
+	restored := filepath.Join(root, "docs (1)")
+	if b, err := os.ReadFile(filepath.Join(restored, "note.txt")); err != nil || string(b) != "keep" {
+		t.Fatalf("restored note.txt = %q, %v", b, err)
+	}
+	if _, err := os.Stat(filepath.Join(restored, "late.txt")); !os.IsNotExist(err) {
+		t.Fatalf("aborted part was restored: %v", err)
+	}
+}
+
+// With two copies present, cleanup removes the real one and still refuses a
+// same-named link inside the trash data tree, so a directory outside the root
+// that the link points at is never touched.
+func TestStageAbortRemovesValidCopiesButRefusesTrashLink(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "data")
+	outside := filepath.Join(base, "outside")
+	docs := filepath.Join(root, "docs")
+	if err := os.MkdirAll(docs, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	st, err := NewStore(root, 64<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch, err := st.NewUploadBatch("docs", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := batch.Add("a.txt", strings.NewReader("staged")); err != nil {
+		t.Fatal(err)
+	}
+	stageName := batch.stageName
+
+	simulateCrossDevice(t, func(oldname, newname string) bool {
+		return oldname == docs && filepath.Base(newname) == trashDataName
+	})
+	simulateCleanupFailure(t, func(path string) bool { return path == docs })
+	if err := st.Delete("docs"); !errors.Is(err, errSourceCleanup) {
+		t.Fatalf("Delete = %v, want errSourceCleanup", err)
+	}
+	id := trashItemID(t, st)
+	trashData := filepath.Join(root, trashDirName, id, trashDataName)
+	source := filepath.Join(docs, stageName)
+	inTrash := filepath.Join(trashData, stageName)
+	if err := os.WriteFile(filepath.Join(outside, "keep.txt"), []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Replace the trash copy with a link named exactly like the staging
+	// directory that points outside the root.
+	if err := os.RemoveAll(inTrash); err != nil {
+		t.Fatal(err)
+	}
+	createDirLink(t, outside, inTrash)
+
+	batch.Abort()
+	if _, err := os.Stat(source); !os.IsNotExist(err) {
+		t.Fatalf("real staging copy survived Abort: %v", err)
+	}
+	if b, err := os.ReadFile(filepath.Join(outside, "keep.txt")); err != nil || string(b) != "keep" {
+		t.Fatalf("cleanup followed a link out of root: outside keep.txt = %q, %v", b, err)
+	}
+}

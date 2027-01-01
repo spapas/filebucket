@@ -1276,14 +1276,20 @@ func (s *Store) stageAt(parent, name string) string {
 const (
 	maxStageWalkDepth = 64
 	maxStageWalkDirs  = 10000
+	// maxStageCleanupPasses bounds how many times removeStage re-collects
+	// staging copies; more than one pass catches a copy taken concurrently
+	// with cleanup, e.g. by a trash move copying a tree that still contained
+	// the staging directory.
+	maxStageCleanupPasses = 4
 )
 
-// walkForStage searches start (inclusive) and its subdirectories for a direct
-// child directory named exactly name. It is a bounded breadth-first walk that
-// never follows symbolic links or junctions and only descends into real
-// directories in allowed locations. It returns the staging directory path, or
-// "" when none was found, and the number of directories visited.
-func (s *Store) walkForStage(start, name string) (string, int) {
+// walkForStage searches start (inclusive) and its subdirectories for direct
+// child directories named exactly name. It is a bounded breadth-first walk
+// that never follows symbolic links or junctions and only descends into real
+// directories in allowed locations. visit is called with each validated
+// directory found; returning false stops the walk early. It returns the number
+// of directories visited.
+func (s *Store) walkForStage(start, name string, visit func(string) bool) int {
 	type walkItem struct {
 		dir   string
 		depth int
@@ -1304,8 +1310,8 @@ func (s *Store) walkForStage(start, name string) (string, int) {
 		for _, e := range entries {
 			ename := e.Name()
 			if ename == name {
-				if p := s.stageAt(it.dir, name); p != "" {
-					return p, visited
+				if p := s.stageAt(it.dir, name); p != "" && !visit(p) {
+					return visited
 				}
 				continue
 			}
@@ -1326,30 +1332,29 @@ func (s *Store) walkForStage(start, name string) (string, int) {
 			queue = append(queue, walkItem{dir: real, depth: it.depth + 1})
 		}
 	}
-	return "", visited
+	return visited
 }
 
-// findStageInTrash searches the data trees of the trash items for the batch's
-// staging directory. Store.Delete moves a destination directory (carrying the
-// staging directory with it) into a trash item, so Abort and Commit must
-// still find staging that is currently in trash. Each trash item is validated
-// structurally before it is walked.
-func (s *Store) findStageInTrash(name string) string {
+// eachTrashData calls fn with the data directory of every validated trash item
+// and stops when fn returns false. The trash directory, each item directory and
+// its data directory must be real directories, not symbolic links or
+// junctions, and the item ID must be a plain trash ID.
+func (s *Store) eachTrashData(fn func(data string) bool) {
 	trash := filepath.Join(s.root, trashDirName)
 	if _, isLink, err := pathLink(trash); err != nil || isLink {
-		return ""
+		return
 	}
 	realTrash, err := realPath(trash)
 	if err != nil || realTrash != trash {
-		return ""
+		return
 	}
 	info, err := os.Lstat(trash)
 	if err != nil || !info.IsDir() {
-		return ""
+		return
 	}
 	items, err := os.ReadDir(trash)
 	if err != nil {
-		return ""
+		return
 	}
 	for _, it := range items {
 		if !it.IsDir() || !validTrashID(it.Name()) {
@@ -1366,11 +1371,10 @@ func (s *Store) findStageInTrash(name string) string {
 		if dinfo, err := os.Lstat(data); err != nil || !dinfo.IsDir() {
 			continue
 		}
-		if p, _ := s.walkForStage(data, name); p != "" {
-			return p
+		if !fn(data) {
+			return
 		}
 	}
-	return ""
 }
 
 // findStage locates a batch's staging directory. The recorded path is tried
@@ -1389,39 +1393,94 @@ func (s *Store) findStage(stage, name string) string {
 			return p
 		}
 	}
-	if p, _ := s.walkForStage(s.root, name); p != "" {
-		return p
+	found := ""
+	s.walkForStage(s.root, name, func(p string) bool { found = p; return false })
+	if found != "" {
+		return found
 	}
-	return s.findStageInTrash(name)
+	s.eachTrashData(func(data string) bool {
+		s.walkForStage(data, name, func(p string) bool { found = p; return false })
+		return found == ""
+	})
+	return found
 }
 
-// removeStage deletes a batch's hidden staging directory wherever it now
-// lives. The path is located and validated first (real parent inside the root
-// or a validated trash data tree, entry not a link, exact hidden name match),
-// so cleanup never follows a symlink or junction out of the root and never
-// deletes anything that is not this batch's staging directory.
-func (s *Store) removeStage(stage, name string) {
-	target := s.findStage(stage, name)
+// findAllStages returns every validated directory carrying the batch's unique
+// staging name: the recorded path, anything the root walk finds, and anything
+// found in the trash items' data trees. A cross-device trash move whose source
+// cleanup failed keeps both copies on purpose (see moveEntry), so more than one
+// copy can exist. Paths are de-duplicated and only exact hidden-name matches in
+// allowed locations are returned.
+func (s *Store) findAllStages(stage, name string) []string {
+	if name == "" || !hasHiddenName(name) || filepath.Base(name) != name {
+		return nil
+	}
+	var out []string
+	seen := make(map[string]bool)
+	add := func(p string) bool {
+		if p != "" && !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+		return true
+	}
+	if stage != "" && filepath.Base(stage) == name {
+		add(s.stageAt(filepath.Dir(stage), name))
+	}
+	s.walkForStage(s.root, name, add)
+	s.eachTrashData(func(data string) bool {
+		s.walkForStage(data, name, add)
+		return true
+	})
+	return out
+}
+
+// removeStageAt deletes one staging directory after re-validating that it is
+// still the exact hidden directory name inside a real parent in an allowed
+// location (inside the root, or inside a validated trash item's data tree) and
+// that the entry is a real directory and not a symbolic link or junction.
+func (s *Store) removeStageAt(target, name string) bool {
 	if target == "" || filepath.Base(target) != name {
-		return
+		return false
 	}
 	parent := filepath.Dir(target)
 	if real, err := realPath(parent); err != nil || real != parent {
-		return
+		return false
 	}
 	if !s.stageParentAllowed(parent) {
-		return
+		return false
 	}
 	if filepath.Join(parent, name) != target {
-		return
+		return false
 	}
 	if _, isLink, err := pathLink(target); err != nil || isLink {
-		return
+		return false
 	}
 	if info, err := os.Lstat(target); err != nil || !info.IsDir() {
-		return
+		return false
 	}
-	os.RemoveAll(target)
+	return os.RemoveAll(target) == nil
+}
+
+// removeStage deletes every copy of a batch's hidden staging directory wherever
+// it now lives, and returns only once none remain (or a pass removes nothing).
+// Each copy is located and validated first, so cleanup never follows a symlink
+// or junction out of the root and never deletes anything that is not this
+// batch's staging directory.
+func (s *Store) removeStage(stage, name string) {
+	for pass := 0; pass < maxStageCleanupPasses; pass++ {
+		removed := 0
+		for _, target := range s.findAllStages(stage, name) {
+			if s.removeStageAt(target, name) {
+				removed++
+			}
+		}
+		if removed == 0 {
+			return
+		}
+		// The recorded path is only a hint; once a pass ran, look by name.
+		stage = ""
+	}
 }
 
 // Commit moves every staged file into the destination directory and returns
